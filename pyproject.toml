@@ -28,7 +28,9 @@ classifiers = [
 ]
 dependencies = [
     "pikepdf>=10.14,<11",
-    "lxml>=6.1.1",
+    # lxml 6.2.1 ships no CPython 3.14 Windows wheels; installing it there
+    # requires a local libxml2/libxslt build.
+    "lxml>=6.1.1,!=6.2.1",
     "click>=8.4.2",
     "colorama>=0.4.6",
     "tqdm>=4.68.3",
