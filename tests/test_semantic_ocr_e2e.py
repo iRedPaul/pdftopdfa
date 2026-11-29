@@ -60,6 +60,27 @@ def _model_snapshot(model_directories: tuple[Path, Path]) -> tuple[object, ...]:
     return tuple(entries)
 
 
+def _text_layer_words(path: Path) -> str:
+    """Return the first page's text in content order without whitespace.
+
+    pdfminer's layout analysis splits rotated text into single letters, so the
+    text-layer checks read the page with PDFium instead.
+    """
+    import pypdfium2
+
+    document = pypdfium2.PdfDocument(str(path))
+    try:
+        page = document[0]
+        text_page = page.get_textpage()
+        try:
+            return "".join(text_page.get_text_range().upper().split())
+        finally:
+            text_page.close()
+            page.close()
+    finally:
+        document.close()
+
+
 def _roles(pdf: pikepdf.Pdf) -> set[str]:
     root = resolve_indirect(pdf.Root["/StructTreeRoot"])
     pending = [root.get("/K")]
@@ -93,9 +114,9 @@ def _mixed_ocr_source(path: Path, *, rotation: int) -> None:
     drawing = ImageDraw.Draw(image)
     # The raster maps 10 px to 1 pt with its top-left corner at (10, 110), so
     # this header baseline is at (15, 98.3) pt in 6.8 pt type, exactly like the
-    # native text below. OCRmyPDF's redo mask misses that unencoded Helvetica,
-    # so both copies reach the OCR raster; they must coincide to read as clean
-    # text instead of an environment-dependent overprint.
+    # native text below. Blanking the native text, which uses an unencoded
+    # Helvetica that OCRmyPDF's own redo mask misses, also blanks this scanned
+    # copy, so OCR must recognize only the scanned body.
     drawing.text((50, 117), "NATIVE HDR", fill="black", font=font, anchor="ls")
     drawing.text((120, 500), "SCAN BODY 789", fill="black", font=font)
 
@@ -294,6 +315,9 @@ def test_real_mixed_ocr_keeps_native_and_scan_semantics_once(
     assert result.success is True
     assert result.validation_failed is False
     assert validate_with_verapdf(output, flavour=level).compliant is True
+    words = _text_layer_words(output)
+    assert words.count("NATIVEHDR") == 1
+    assert words.count("SCANBODY789") == 1
     roundtrip = tmp_path / f"mixed-ocr-{level}-{rotation}-roundtrip.pdf"
     with pikepdf.Pdf.open(output) as pdf:
         page = pdf.pages[0]
@@ -311,8 +335,10 @@ def test_real_mixed_ocr_keeps_native_and_scan_semantics_once(
         form_markers = _content_markers(ocr_form)
         assert [marker[2] for marker in page_markers if marker[2] is not None] == [0]
         assert ("/Artifact", "/Layout", None) in page_markers
-        assert [marker[2] for marker in form_markers if marker[2] is not None] == [1]
-        assert ("/Artifact", "/Layout", None) in form_markers
+        # The native header is blanked before recognition, so the OCR Form
+        # holds only the scanned body and no OCR duplicate to demote.
+        assert [marker[2] for marker in form_markers if marker[2] is not None] == [0]
+        assert all(marker[0] != "/Artifact" for marker in form_markers)
         assert "/StructParents" in page.obj
         assert "/StructParents" in ocr_form
         assert int(page.obj["/StructParents"]) != int(ocr_form["/StructParents"])
@@ -320,9 +346,8 @@ def test_real_mixed_ocr_keeps_native_and_scan_semantics_once(
         page_owners = resolve_indirect(parent_tree[int(page.obj["/StructParents"])])
         form_owners = resolve_indirect(parent_tree[int(ocr_form["/StructParents"])])
         assert isinstance(page_owners, Array) and len(page_owners) == 1
-        assert isinstance(form_owners, Array) and len(form_owners) == 2
-        assert resolve_indirect(form_owners[0]) is None
-        assert isinstance(resolve_indirect(form_owners[1]), Dictionary)
+        assert isinstance(form_owners, Array) and len(form_owners) == 1
+        assert isinstance(resolve_indirect(form_owners[0]), Dictionary)
         structure = _structure_dictionaries(pdf)
         mcrs = [item for item in structure if item.get("/Type") == Name.MCR]
         assert len(mcrs) == 2
@@ -331,7 +356,7 @@ def test_real_mixed_ocr_keeps_native_and_scan_semantics_once(
             sum(
                 "/Stm" in item
                 and resolve_indirect(item["/Stm"]).objgen == ocr_form.objgen
-                and int(item["/MCID"]) == 1
+                and int(item["/MCID"]) == 0
                 for item in mcrs
             )
             == 1
@@ -349,6 +374,104 @@ def test_real_mixed_ocr_keeps_native_and_scan_semantics_once(
         pdf.save(roundtrip)
 
     assert validate_with_verapdf(roundtrip, flavour=level).compliant is True
+
+
+def _user_unit_redo_source(path: Path, *, encoded: bool) -> None:
+    # 300 x 400 units at /UserUnit 2 with a 400 dpi scan: OCRmyPDF records
+    # 800 dpi on the raster, which pdftopdfa renders at its 600 dpi
+    # oversampling, so OCRmyPDF's own blank for the native text lands 4/3 as
+    # far from the MediaBox origin, on SCAN MIDDLE.
+    pixels_per_unit = 2 * 400 / 72
+    image = Image.new(
+        "L",
+        (round(300 * pixels_per_unit), round(400 * pixels_per_unit)),
+        255,
+    )
+    font_path = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "pdftopdfa"
+        / "resources"
+        / "fonts"
+        / "LiberationSans-Regular.ttf"
+    )
+    font = ImageFont.truetype(
+        font_path,
+        round(18 * pixels_per_unit),
+        layout_engine=ImageFont.Layout.BASIC,
+    )
+    drawing = ImageDraw.Draw(image)
+    for (x, y), text in (((40, 40), "SCAN LOWER 789"), ((60, 130), "SCAN MIDDLE 456")):
+        drawing.text(
+            (round(x * pixels_per_unit), round((400 - y) * pixels_per_unit)),
+            text,
+            fill=0,
+            font=font,
+            anchor="ls",
+        )
+
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page(page_size=(300, 400))
+    raster = pdf.make_stream(zlib.compress(image.tobytes()))
+    raster["/Type"] = Name.XObject
+    raster["/Subtype"] = Name.Image
+    raster["/Width"] = image.width
+    raster["/Height"] = image.height
+    raster["/ColorSpace"] = Name.DeviceGray
+    raster["/BitsPerComponent"] = 8
+    raster["/Filter"] = Name.FlateDecode
+    font_resource = Dictionary(
+        Type=Name.Font,
+        Subtype=Name.Type1,
+        BaseFont=Name.Helvetica,
+    )
+    if encoded:
+        font_resource["/Encoding"] = Name.WinAnsiEncoding
+    page.obj["/Resources"] = Dictionary(
+        Font=Dictionary(F1=pdf.make_indirect(font_resource)),
+        XObject=Dictionary(Im0=raster),
+    )
+    page.obj["/Contents"] = pdf.make_stream(
+        b"q 300 0 0 400 0 0 cm /Im0 Do Q\nBT /F1 18 Tf 40 100 Td (NATIVE HEADER) Tj ET"
+    )
+    page.obj["/UserUnit"] = 2
+    pdf.save(path)
+
+
+@pytest.mark.parametrize("encoded", [False, True], ids=["unencoded", "winansi"])
+def test_real_redo_ocr_blanks_native_text_only_where_it_is_rendered(
+    tmp_path: Path,
+    encoded: bool,
+) -> None:
+    """Native text is recognized neither twice nor at the cost of scan text."""
+    detection, recognition = _model_directories()
+    if not is_verapdf_available():
+        pytest.skip("veraPDF is not installed")
+    model_snapshot = _model_snapshot((detection, recognition))
+    source = tmp_path / "user-unit-redo-source.pdf"
+    output = tmp_path / "user-unit-redo.pdf"
+    _user_unit_redo_source(source, encoded=encoded)
+
+    try:
+        result = convert_to_pdfa(
+            source,
+            output,
+            level="2b",
+            ocr_languages=["en"],
+            ocr_detection_model_dir=detection,
+            ocr_recognition_model_dir=recognition,
+            ocr_layout=True,
+            validate=True,
+        )
+    finally:
+        assert _model_snapshot((detection, recognition)) == model_snapshot
+
+    assert result.success is True
+    assert result.validation_failed is False
+    words = _text_layer_words(output)
+    assert words.count("NATIVEHEADER") == 1
+    assert words.count("SCANMIDDLE456") == 1
+    assert words.count("SCANLOWER789") == 1
 
 
 @pytest.mark.parametrize("level", ["2a", "3a"])
