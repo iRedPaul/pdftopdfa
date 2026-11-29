@@ -510,7 +510,14 @@ def _run_tasks(
     total = len(tasks)
     started = time.monotonic()
     next_token = 0
-    process_context = multiprocessing.get_context()
+    # Replacing a timed-out pool happens while executor threads are alive, so
+    # forking this process could deadlock the child. Use the Python 3.14
+    # default (forkserver where available, otherwise spawn) on every version.
+    process_context = multiprocessing.get_context(
+        "forkserver"
+        if "forkserver" in multiprocessing.get_all_start_methods()
+        else "spawn"
+    )
 
     def new_executor():
         start_queue = process_context.Queue()
