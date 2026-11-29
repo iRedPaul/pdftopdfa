@@ -12,8 +12,11 @@ Covers ISO 19005-2 rules 6.2.11.6-1 through 6.2.11.6-4:
 - 6.2.11.6-3: Symbolic TrueType must NOT have /Encoding; Symbolic flag must be set
 - 6.2.11.6-4: Symbolic TrueType with multiple cmaps must have a (3,0) subtable
 
-Additionally, embedded non-symbolic Type1/MMType1 fonts without an
-/Encoding entry get /WinAnsiEncoding added.
+Embedded Type1/MMType1 fonts are left unchanged: without an /Encoding entry
+they use the built-in encoding of their font program, and ISO 19005-2 sets no
+encoding rule for them. Adding /WinAnsiEncoding would silently change every
+code where the built-in encoding differs, for example germandbls in
+StandardEncoding into ucircumflex.
 
 This sanitizer must run after font subsetting: cmap subtables added here
 would otherwise be pruned by the subsetter.
@@ -28,7 +31,6 @@ from fontTools.ttLib import TTFont, newTable
 from fontTools.ttLib.tables._c_m_a_p import cmap_format_4
 from pikepdf import Array, Dictionary, Name, Pdf, Stream
 
-from ..fonts.analysis import is_symbolic_font
 from ..fonts.encodings import STANDARD_ENCODING
 from ..fonts.tounicode import (
     generate_tounicode_for_macroman,
@@ -74,7 +76,6 @@ def sanitize_truetype_encoding(pdf: Pdf) -> dict[str, int]:
         - tt_symbolic_encoding_removed: /Encoding removed from symbolic font
         - tt_symbolic_flag_set: Symbolic bit set in /Flags
         - tt_symbolic_cmap_added: (3,0) cmap added to symbolic font
-        - type1_encoding_added: /WinAnsiEncoding added to Type1/MMType1 font
     """
     result: dict[str, int] = {
         "tt_nonsymbolic_cmap_added": 0,
@@ -82,14 +83,14 @@ def sanitize_truetype_encoding(pdf: Pdf) -> dict[str, int]:
         "tt_symbolic_encoding_removed": 0,
         "tt_symbolic_flag_set": 0,
         "tt_symbolic_cmap_added": 0,
-        "type1_encoding_added": 0,
     }
 
     for font, fd, subtype in _iter_embedded_simple_fonts(pdf):
         try:
             if subtype in ("/Type1", "/MMType1"):
-                _fix_type1_encoding(font, result)
-            elif _classify_truetype_font(font, fd, result):
+                # Their font program defines the encoding; see module docstring.
+                continue
+            if _classify_truetype_font(font, fd, result):
                 _fix_symbolic_truetype(pdf, font, fd, result)
             else:
                 _fix_nonsymbolic_truetype(pdf, font, fd, result)
@@ -103,14 +104,12 @@ def sanitize_truetype_encoding(pdf: Pdf) -> dict[str, int]:
         logger.info(
             "TrueType encoding sanitization: %d (3,1) cmaps added, "
             "%d encodings fixed, %d /Encoding entries removed, "
-            "%d Symbolic flags set, %d (3,0) cmaps added, "
-            "%d Type1 encodings added",
+            "%d Symbolic flags set, %d (3,0) cmaps added",
             result["tt_nonsymbolic_cmap_added"],
             result["tt_nonsymbolic_encoding_fixed"],
             result["tt_symbolic_encoding_removed"],
             result["tt_symbolic_flag_set"],
             result["tt_symbolic_cmap_added"],
-            result["type1_encoding_added"],
         )
 
     return result
@@ -328,28 +327,6 @@ def _save_tt_font(pdf: Pdf, fd: pikepdf.Object, tt_font: TTFont) -> None:
     else:
         new_stream[Name.Subtype] = Name.OpenType
     fd[Name(font_file_key)] = pdf.make_indirect(new_stream)
-
-
-def _fix_type1_encoding(
-    font: pikepdf.Object,
-    result: dict[str, int],
-) -> None:
-    """Adds /WinAnsiEncoding to embedded non-symbolic Type1/MMType1 fonts.
-
-    Args:
-        font: Resolved font Dictionary.
-        result: Result counters dict (modified in place).
-    """
-    if font.get("/Encoding") is not None:
-        return
-    if is_symbolic_font(font):
-        return
-    font[Name.Encoding] = Name.WinAnsiEncoding
-    result["type1_encoding_added"] += 1
-    logger.info(
-        "Added /WinAnsiEncoding to Type1 font: %s (ISO 19005-2, 6.2.11.6)",
-        _safe_str(font.get("/BaseFont") or b""),
-    )
 
 
 def _fix_nonsymbolic_truetype(
