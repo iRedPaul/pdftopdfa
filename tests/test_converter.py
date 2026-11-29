@@ -7353,3 +7353,50 @@ class TestNotdefRemovalGuard:
         assert result.skipped and result.validation_failed
         assert not result.target_produced
         assert (tmp_path / "output.pdf").read_bytes() == source.read_bytes()
+
+
+@pytest.mark.parametrize("level", ["2b", "2u", "3a"])
+def test_encoding_less_standard_font_keeps_standard_encoding_text(
+    tmp_path: Path,
+    level: str,
+) -> None:
+    """Replacing a bare Type1 Standard-14 font keeps its StandardEncoding text.
+
+    Without /Encoding the font uses StandardEncoding. Its replacement must not
+    read the codes as WinAnsiEncoding, which would render "Straße" as "Straûe".
+    """
+    from pdftopdfa.fonts.subsetter import _resolve_simple_font_encoding
+    from pdftopdfa.fonts.tounicode import parse_tounicode_cmap
+
+    source = tmp_path / "bare-helvetica.pdf"
+    output = tmp_path / f"bare-helvetica-{level}.pdf"
+    with pikepdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(400, 200))
+        font = pdf.make_indirect(
+            Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica)
+        )
+        page.obj["/Resources"] = Dictionary(Font=Dictionary(F1=font))
+        page.obj["/Contents"] = pdf.make_stream(
+            b"BT /F1 14 Tf 20 100 Td (Stra\xfbe \xb7 it\047s \xaene \xd0) Tj ET"
+        )
+        pdf.save(source)
+
+    result = convert_to_pdfa(source, output, level=level)
+
+    assert result.success is True
+    assert result.target_produced is True
+    expected = {
+        0x27: ("quoteright", 0x2019),
+        0xAE: ("fi", 0xFB01),
+        0xB7: ("bullet", 0x2022),
+        0xD0: ("emdash", 0x2014),
+        0xFB: ("germandbls", 0x00DF),
+    }
+    with pikepdf.open(output) as pdf:
+        font = resolve_indirect(pdf.pages[0].Resources.Font.F1)
+        assert font.Subtype == Name.TrueType
+        encoding = _resolve_simple_font_encoding(font)
+        mapping = parse_tounicode_cmap(resolve_indirect(font.ToUnicode).read_bytes())
+    for code, (glyph_name, unicode_value) in expected.items():
+        assert encoding[code] == glyph_name
+        assert mapping[code] == unicode_value

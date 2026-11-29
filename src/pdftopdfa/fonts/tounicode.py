@@ -295,6 +295,7 @@ def generate_tounicode_for_standard_encoding() -> dict[int, int]:
     """Generates code-to-Unicode mapping for StandardEncoding.
 
     Uses STANDARD_ENCODING glyph names resolved via Adobe Glyph List (AGL).
+    The ligatures fi and fl are only in the legacy AGL, not in AGLFN.
 
     Returns:
         Dictionary mapping character codes to Unicode codepoints.
@@ -303,6 +304,8 @@ def generate_tounicode_for_standard_encoding() -> dict[int, int]:
     for code, glyph_name in STANDARD_ENCODING.items():
         if glyph_name in agl.AGL2UV:
             code_to_unicode[code] = agl.AGL2UV[glyph_name]
+        elif len(legacy := agl.LEGACY_AGL2UV.get(glyph_name, ())) == 1:
+            code_to_unicode[code] = legacy[0]
     return code_to_unicode
 
 

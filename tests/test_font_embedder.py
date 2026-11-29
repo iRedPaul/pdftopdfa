@@ -1117,6 +1117,71 @@ class TestFontEmbedderIntegration:
         not _liberation_fonts_available(),
         reason="Liberation fonts not installed",
     )
+    def test_embed_missing_type1_font_without_encoding_keeps_standard_encoding(
+        self, pdf_with_helvetica
+    ):
+        """Codes of an encoding-less Type1 font keep their StandardEncoding meaning.
+
+        Reading them as WinAnsiEncoding would turn germandbls into ucircumflex,
+        bullet into periodcentered and quoteright into quotesingle.
+        """
+        from pdftopdfa.fonts.subsetter import _resolve_simple_font_encoding
+
+        pdf = pdf_with_helvetica
+        font = pdf.pages[0].Resources.Font.F1
+        content = b"BT /F1 12 Tf (Stra\xfbe \xb7 it\\047s \xaene \xd0 \x80) Tj ET"
+        pdf.pages[0].Contents = pdf.make_stream(content)
+
+        with FontEmbedder(pdf) as embedder:
+            result = embedder.embed_missing_fonts()
+
+        assert result.fonts_embedded == ["Helvetica"]
+        assert result.fonts_failed == []
+        assert pdf.pages[0].Contents.read_bytes() == content
+        expected = {
+            0x27: ("quoteright", 0x2019),
+            0x53: ("S", 0x0053),
+            0xAE: ("fi", 0xFB01),
+            0xB7: ("bullet", 0x2022),
+            0xD0: ("emdash", 0x2014),
+            0xFB: ("germandbls", 0x00DF),
+            # Undefined in StandardEncoding: keeps the WinAnsi base glyph.
+            0x80: ("Euro", 0x20AC),
+        }
+        encoding = _resolve_simple_font_encoding(font)
+        mapping = parse_tounicode_cmap(font.ToUnicode.read_bytes())
+        with TTFont(BytesIO(font.FontDescriptor.FontFile2.read_bytes())) as tt_font:
+            scale = 1000 / tt_font["head"].unitsPerEm
+            cmap = tt_font.getBestCmap()
+            for code, (glyph_name, unicode_value) in expected.items():
+                assert encoding[code] == glyph_name
+                assert mapping[code] == unicode_value
+                advance = tt_font["hmtx"].metrics[cmap[unicode_value]][0]
+                assert font.Widths[code - int(font.FirstChar)] == round(advance * scale)
+
+    @pytest.mark.skipif(
+        not _liberation_fonts_available(),
+        reason="Liberation fonts not installed",
+    )
+    def test_embed_missing_truetype_font_without_encoding_uses_winansi(
+        self, pdf_with_helvetica
+    ):
+        """Encoding-less TrueType fonts keep the WinAnsiEncoding replacement."""
+        font = pdf_with_helvetica.pages[0].Resources.Font.F1
+        font[Name.Subtype] = Name.TrueType
+        font[Name.BaseFont] = Name("/Arial")
+
+        with FontEmbedder(pdf_with_helvetica) as embedder:
+            result = embedder.embed_missing_fonts()
+
+        assert result.fonts_embedded == ["Arial"]
+        assert font.Encoding == Name.WinAnsiEncoding
+        assert parse_tounicode_cmap(font.ToUnicode.read_bytes())[0xFB] == 0x00FB
+
+    @pytest.mark.skipif(
+        not _liberation_fonts_available(),
+        reason="Liberation fonts not installed",
+    )
     @pytest.mark.parametrize(
         "entries",
         [
