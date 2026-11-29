@@ -97,10 +97,11 @@ jobs:
           python-version: "3.14"
 
       - name: Set up Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: "21"
+          # Temurin 25.0.5.1+2 (JEP 322 patch release) in setup-java notation
+          java-version: "25.0.5+1.2"
 
       - name: Install dependencies
         run: |
@@ -109,11 +110,11 @@ jobs:
 
       - name: Install pinned veraPDF
         env:
-          VERAPDF_SHA256: 6cc6341cb1af644044054b81f00a6590a7918abb18f762243de115258bcad838
+          VERAPDF_SHA256: 04415ef3f149526a3048b9889723e81320ddf013bd891bcc7f0f297f3eadcc23
         run: |
           curl --fail --location --retry 3 \
             --output verapdf-installer.zip \
-            https://software.verapdf.org/rel/1.30/verapdf-greenfield-1.30.2-installer.zip
+            https://software.verapdf.org/rel/1.30/verapdf-greenfield-1.30.4-installer.zip
           echo "$VERAPDF_SHA256  verapdf-installer.zip" | sha256sum --check
           unzip -q verapdf-installer.zip -d verapdf-installer
           cat > auto-install.xml <<'EOF'
@@ -134,7 +135,7 @@ jobs:
           </AutomatedInstallation>
           EOF
           java -jar \
-            verapdf-installer/verapdf-greenfield-1.30.2/verapdf-izpack-installer-1.30.2.jar \
+            verapdf-installer/verapdf-greenfield-1.30.4/verapdf-izpack-installer-1.30.4.jar \
             auto-install.xml
           "${{ runner.temp }}/verapdf/verapdf" --version
 

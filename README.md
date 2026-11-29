@@ -416,7 +416,7 @@ python -m pytest
 The test suite covers fonts, color profiles, metadata, sanitization, OCR, and
 end-to-end conversion.
 
-CI additionally installs the checksum-pinned veraPDF 1.30.2 distribution and
+CI additionally installs the checksum-pinned veraPDF 1.30.4 distribution and
 runs a real dual PDF/A/PDF/UA-1 conversion gate rather than mocking the
 validator boundary.
 
