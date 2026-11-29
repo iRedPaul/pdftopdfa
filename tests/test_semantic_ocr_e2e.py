@@ -87,9 +87,16 @@ def _mixed_ocr_source(path: Path, *, rotation: int) -> None:
         / "fonts"
         / "LiberationSans-Regular.ttf"
     )
-    font = ImageFont.truetype(font_path, 68)
+    # Pin BASIC layout: Pillow uses raqm only when a FriBiDi library happens to
+    # be installed, and raqm's kerning would move the scanned glyphs.
+    font = ImageFont.truetype(font_path, 68, layout_engine=ImageFont.Layout.BASIC)
     drawing = ImageDraw.Draw(image)
-    drawing.text((50, 55), "NATIVE HDR", fill="black", font=font)
+    # The raster maps 10 px to 1 pt with its top-left corner at (10, 110), so
+    # this header baseline is at (15, 98.3) pt in 6.8 pt type, exactly like the
+    # native text below. OCRmyPDF's redo mask misses that unencoded Helvetica,
+    # so both copies reach the OCR raster; they must coincide to read as clean
+    # text instead of an environment-dependent overprint.
+    drawing.text((50, 117), "NATIVE HDR", fill="black", font=font, anchor="ls")
     drawing.text((120, 500), "SCAN BODY 789", fill="black", font=font)
 
     pdf = pikepdf.Pdf.new()
@@ -114,7 +121,7 @@ def _mixed_ocr_source(path: Path, *, rotation: int) -> None:
         XObject=Dictionary(Im0=raster),
     )
     page.obj["/Contents"] = pdf.make_stream(
-        b"q 80 0 0 100 10 10 cm /Im0 Do Q\nBT /F1 8 Tf 15 100 Td (NATIVE HDR) Tj ET"
+        b"q 80 0 0 100 10 10 cm /Im0 Do Q\nBT /F1 6.8 Tf 15 98.3 Td (NATIVE HDR) Tj ET"
     )
     page.obj["/MediaBox"] = Array([0, 0, 100, 120])
     page.obj["/CropBox"] = Array([10, 10, 90, 110])
