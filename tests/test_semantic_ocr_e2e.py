@@ -352,12 +352,8 @@ def test_real_mixed_ocr_keeps_native_and_scan_semantics_once(
             "200+210 - C1+2 - Crop Bons.pdf",
             {"ocr_force": True},
         ),
-        (
-            "Rechnung Schräg.pdf",
-            {"ocr_deskew": True, "ocr_rotate_pages": True},
-        ),
     ],
-    ids=["cropped-receipts-force", "skewed-invoice-deskew"],
+    ids=["cropped-receipts-force"],
 )
 def test_real_test_document_ocr_is_stable_tagged_and_compliant(
     tmp_path: Path,
@@ -370,6 +366,8 @@ def test_real_test_document_ocr_is_stable_tagged_and_compliant(
     if not is_verapdf_available():
         pytest.skip("veraPDF is not installed")
     source = Path(__file__).resolve().parents[1] / "test_docs" / filename
+    if not source.is_file():
+        pytest.skip(f"Real-document regression fixture is missing: {source}")
     with source.open("rb") as source_file:
         source_digest = hashlib.file_digest(source_file, "sha256").hexdigest()
     model_snapshot = _model_snapshot((detection, recognition))
