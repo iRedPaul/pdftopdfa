@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import re
@@ -28,7 +29,7 @@ from ocrmypdf.builtin_plugins import pypdfium as pypdfium_rasterizer
 from ocrmypdf.helpers import Resolution
 from ocrmypdf.hocrtransform import Baseline, BoundingBox, OcrClass, OcrElement
 from ocrmypdf.pluginspec import OcrEngine, OrientationConfidence
-from pdfminer.encodingdb import EncodingDB
+from pdfminer.encodingdb import EncodingDB, name2unicode
 from pdfminer.fontmetrics import FONT_METRICS
 from pdfminer.layout import LTChar
 from pdfminer.pdfdevice import PDFTextDevice
@@ -51,6 +52,7 @@ from ._ocr_runtime import (
     validate_ocr_execution_provider,
 )
 from .exceptions import OCRError
+from .fonts.encodings import SYMBOL_ENCODING, ZAPFDINGBATS_ENCODING
 from .ocr import (
     _OCR_MANIFEST_SCHEMA_VERSION,
     _OCR_MAX_PAGE_RASTER_PIXELS,
@@ -84,6 +86,8 @@ _OCRMYPDF_PAGE_RASTER = "rasterize.png"
 # raster pixels off; smaller offsets come from rounding the raster size.
 _TEXT_MASK_TOLERANCE_PIXELS = 2.0
 _PIXEL_COMPARISON_ROWS = 256
+# Space advances from Adobe's Symbol and ZapfDingbats AFM files.
+_SYMBOLIC_STANDARD_SPACE_WIDTHS = {"Symbol": 250.0, "ZapfDingbats": 278.0}
 
 _TextArea = tuple[float, float, float, float]
 
@@ -2181,6 +2185,52 @@ def rasterize_pdf_page(
     )
 
 
+@functools.cache
+def _symbolic_standard_widths(basefont: str) -> dict[int, float]:
+    """Return the code-keyed built-in widths of Symbol or ZapfDingbats.
+
+    Both fonts select glyphs through their own built-in encodings, which
+    pdfminer's ``EncodingDB`` lacks. pdfminer keys its Symbol metrics by the
+    Unicode value of each glyph name and its ZapfDingbats metrics by the number
+    in each ``aN`` glyph name, so the ``a32`` entry hides the space width.
+    """
+    metrics = FONT_METRICS[basefont][1]
+    if basefont == "Symbol":
+        encoding, metric_key = SYMBOL_ENCODING, name2unicode
+    else:
+        encoding = ZAPFDINGBATS_ENCODING
+
+        def metric_key(glyph_name: str) -> str:
+            return chr(int(glyph_name.removeprefix("a")))
+
+    widths: dict[int, float] = {}
+    for code, glyph_name in encoding.items():
+        if glyph_name == "space":
+            widths[code] = _SYMBOLIC_STANDARD_SPACE_WIDTHS[basefont]
+            continue
+        try:
+            width = metrics.get(metric_key(glyph_name))
+        except (KeyError, ValueError):
+            continue
+        if width is not None:
+            widths[code] = float(width)
+    return widths
+
+
+def _explicit_widths(spec: Mapping[str, object]) -> dict[int, float]:
+    """Return the /Widths advances that PDFium uses instead of built-in ones."""
+    first_char = resolve1(spec.get("FirstChar", 0))
+    widths = resolve1(spec.get("Widths"))
+    if not isinstance(first_char, int) or not isinstance(widths, list):
+        return {}
+    explicit: dict[int, float] = {}
+    for code, width in enumerate(widths, start=first_char):
+        width = resolve1(width)
+        if 0 <= code <= 255 and isinstance(width, int | float):
+            explicit[code] = float(width)
+    return explicit
+
+
 class _StandardFontResourceManager(PDFResourceManager):
     """Give text masking the glyph widths that OCRmyPDF's pdfminer patch drops.
 
@@ -2190,31 +2240,42 @@ class _StandardFontResourceManager(PDFResourceManager):
     CourierNew and TimesNewRoman aliases from built-in tables keyed by
     character, ignoring /Widths. Without a character map those glyphs get zero
     width, form no text box, and OCRmyPDF never blanks them. This private
-    manager restores pdfminer's default encoding on exactly those fonts and
+    manager gives exactly those fonts the advances PDFium renders with and
     records them; the process-wide patch and OCRmyPDF's own analysis stay
     untouched.
     """
 
     def __init__(self) -> None:
         super().__init__(caching=True)
-        # Holding the fonts keeps their ids unique while the page is analyzed.
-        self.repaired_fonts: dict[int, PDFFont] = {}
+        # Maps each font's id to the font and its /Widths advances. Holding the
+        # fonts keeps their ids unique while the page is analyzed.
+        self.repaired_fonts: dict[int, tuple[PDFFont, dict[int, float]]] = {}
 
     def get_font(self, objid: object, spec: Mapping[str, object]) -> PDFFont:
         font = super().get_font(objid, spec)
+        basefont = getattr(font, "basefont", None)
         if (
             isinstance(font, PDFSimpleFont)
             and not font.cid2unicode
             and not font.unicode_map
             and "Encoding" not in spec
-            and getattr(font, "basefont", None) in FONT_METRICS
+            and basefont in FONT_METRICS
         ):
-            # These are pdfminer's defaults before OCRmyPDF's patch runs.
-            subtype = literal_name(resolve1(spec.get("Subtype")))
-            font.cid2unicode = EncodingDB.get_encoding(
-                "WinAnsiEncoding" if subtype == "TrueType" else "StandardEncoding"
-            )
-            self.repaired_fonts[id(font)] = font
+            if basefont in _SYMBOLIC_STANDARD_SPACE_WIDTHS:
+                # char_width tries integer codes before characters. A new dict
+                # keeps pdfminer's shared metrics table unchanged.
+                font.widths = font.widths | _symbolic_standard_widths(basefont)
+            else:
+                # These are pdfminer's defaults before OCRmyPDF's patch runs.
+                subtype = literal_name(resolve1(spec.get("Subtype")))
+                font.cid2unicode = EncodingDB.get_encoding(
+                    "WinAnsiEncoding" if subtype == "TrueType" else "StandardEncoding"
+                )
+            advances = {
+                code: width * font.hscale
+                for code, width in _explicit_widths(spec).items()
+            }
+            self.repaired_fonts[id(font)] = (font, advances)
         return font
 
 
@@ -2248,7 +2309,12 @@ class _RepairedGlyphDevice(PDFTextDevice):
         ncs: PDFColorSpace,
         graphicstate: PDFGraphicState,
     ) -> float:
+        glyph_width = font.char_width(cid)
+        repaired = self._repaired_fonts.get(id(font))
+        advance = repaired[1].get(cid, glyph_width) if repaired else glyph_width
         # Same glyph geometry as pdfminer's PDFLayoutAnalyzer.render_char.
+        # PDFium advances these glyphs by /Widths but draws each one at its
+        # built-in width, so the box spans the wider of the two.
         glyph = LTChar(
             matrix,
             font,
@@ -2256,15 +2322,15 @@ class _RepairedGlyphDevice(PDFTextDevice):
             scaling,
             rise,
             "",
-            font.char_width(cid),
+            max(glyph_width, advance),
             font.char_disp(cid),
             ncs,
             graphicstate,
         )
-        if id(font) in self._repaired_fonts:
+        if repaired is not None:
             # OCRmyPDF treats every render mode except 3 as visible text.
             self.glyphs.append((glyph.bbox, self._render_mode != 3))
-        return glyph.adv
+        return advance * fontsize * scaling
 
 
 def _repaired_font_glyphs(page: PageContext) -> list[tuple[_TextArea, bool]]:

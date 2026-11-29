@@ -2372,6 +2372,79 @@ def test_text_mask_adds_exactly_the_text_areas_ocrmypdf_misses(
         assert all(box[2] > box[0] and visible for box, visible in glyphs)
 
 
+@pytest.mark.parametrize(
+    ("font", "text"),
+    [
+        (
+            Dictionary(
+                Type=Name.Font,
+                Subtype=Name.Type1,
+                BaseFont=Name("/Times-Roman"),
+                FirstChar=87,
+                LastChar=87,
+                Widths=Array([250]),
+            ),
+            b"WWWW",
+        ),
+        (
+            Dictionary(
+                Type=Name.Font,
+                Subtype=Name.Type1,
+                BaseFont=Name.Helvetica,
+                FirstChar=105,
+                LastChar=105,
+                Widths=Array([1000]),
+            ),
+            b"iiii",
+        ),
+        (Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Symbol), b"AAAA"),
+        (
+            Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.ZapfDingbats),
+            b"! !4",
+        ),
+    ],
+    ids=["narrow-widths", "wide-widths", "symbol", "zapfdingbats"],
+)
+def test_repaired_glyph_boxes_match_pdfium_layout(
+    tmp_path: Path,
+    font: Dictionary,
+    text: bytes,
+) -> None:
+    """Each mask box starts where PDFium draws the glyph and covers its cell.
+
+    PDFium advances by /Widths but draws each glyph at its built-in width, and
+    Symbol and ZapfDingbats use their own built-in encodings.
+    """
+    pdfium = pytest.importorskip("pypdfium2")
+    input_path = tmp_path / "font.pdf"
+    with Pdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(300, 100))
+        page.obj[Name.Resources] = Dictionary(Font=Dictionary(F1=font))
+        page.obj[Name.Contents] = pdf.make_stream(
+            b"BT /F1 18 Tf 20 50 Td (" + text + b") Tj ET"
+        )
+        pdf.save(input_path)
+
+    glyphs = ocr_paddle._repaired_font_glyphs(
+        SimpleNamespace(
+            origin=input_path,
+            pageinfo=PdfInfo(input_path, detailed_analysis=True)[0],
+        )
+    )
+    with pdfium.PdfDocument(input_path) as document:
+        text_page = document[0].get_textpage()
+        cells = [
+            text_page.get_charbox(index, loose=True)
+            for index in range(text_page.count_chars())
+        ]
+
+    assert len(glyphs) == len(cells) == len(text)
+    for (box, _visible), cell in zip(glyphs, cells, strict=True):
+        assert box[0] == pytest.approx(cell[0], abs=0.01)
+        # PDFium's substitute fonts differ slightly from the AFM widths.
+        assert box[2] == pytest.approx(cell[2], abs=1.0)
+
+
 def test_high_native_dpi_is_capped_before_real_rasterization(
     tmp_path: Path,
     model_dirs: tuple[Path, Path],
