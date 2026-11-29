@@ -550,7 +550,9 @@ When OCR is enabled, processing runs for the document:
   cannot carry legible text and do not qualify.
 - Digital pages with non-whitespace text and no qualifying image are skipped. A
   conservatively identified full-page scan with a visible native text overlay
-  is instead re-OCRed in a targeted run that retains the native text.
+  is instead re-OCRed in a targeted run that retains the native text. The
+  visible native text is masked in the OCR raster first, so it is not
+  recognized a second time.
 - Mixed documents are handled page by page.
 
 Supplementary OCR is additive. Before recognition, every existing text area,
@@ -597,6 +599,7 @@ Python uses `ocr_force=True`. Requesting any OCR processing bypasses the
 document-level already-compliant PDF/A skip path. Force mode additionally:
 
 - replaces existing OCR text layers;
+- masks visible native text in the OCR raster, so it is not recognized again;
 - does not bypass signed-PDF protection;
 - cannot be combined with `--deskew` or `ocr_deskew=True`.
 
