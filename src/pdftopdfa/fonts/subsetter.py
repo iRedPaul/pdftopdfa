@@ -438,7 +438,7 @@ class FontSubsetter:
                     encoding_map = _builtin_cff_encoding(original_data)
                     if not encoding_map:
                         result.fonts_skipped.append(
-                            f"{font_name} (built-in encoding unresolved)"
+                            f"{font_name} (built-in encoding not subsettable)"
                         )
                         return
                     builtin_glyph_names = True
@@ -512,12 +512,15 @@ class FontSubsetter:
 def _builtin_cff_encoding(font_data: bytes) -> dict[int, str] | None:
     """Return the built-in encoding of a name-keyed CFF OpenType program.
 
+    fontTools resets a CFF Encoding to StandardEncoding when it subsets, so
+    only programs that already use StandardEncoding keep their glyph selection.
+
     Args:
         font_data: OpenType font bytes.
 
     Returns:
         Mapping from character codes to the program's glyph names, or None
-        when the program has no name-keyed CFF table.
+        when the program has no name-keyed CFF table or another Encoding.
     """
     from fontTools.ttLib import TTFont
 
@@ -526,7 +529,7 @@ def _builtin_cff_encoding(font_data: bytes) -> dict[int, str] | None:
             if "CFF " not in tt_font:
                 return None
             top_dict = tt_font["CFF "].cff.topDictIndex[0]
-            if hasattr(top_dict, "ROS"):
+            if hasattr(top_dict, "ROS") or top_dict.Encoding != "StandardEncoding":
                 return None
             return cff_encoding_glyph_names(top_dict)
     except Exception:

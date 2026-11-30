@@ -1125,10 +1125,11 @@ class TestFontSubsetterFontFile3:
         assert fd.get("/FontFile2") is None
 
 
-def _make_standard_encoded_cff_otf_data() -> bytes:
+def _make_standard_encoded_cff_otf_data(encoding: list[str] | None = None) -> bytes:
     """Creates a CFF OpenType font whose built-in encoding is StandardEncoding.
 
-    Code 0xFB selects germandbls there, while U+00FB is ucircumflex.
+    Code 0xFB selects germandbls there, while U+00FB is ucircumflex. A given
+    ``encoding`` replaces StandardEncoding as the built-in encoding.
     """
     from fontTools.fontBuilder import FontBuilder
     from fontTools.misc.psCharStrings import T2CharString
@@ -1149,6 +1150,8 @@ def _make_standard_encoded_cff_otf_data() -> bytes:
         charstring.program.append("endchar")
         charstrings[name] = charstring
     fb.setupCFF("StandardCFF", {}, charstrings, {})
+    if encoding is not None:
+        fb.font["CFF "].cff.topDictIndex[0].Encoding = encoding
     buffer = BytesIO()
     fb.font.save(buffer)
     return buffer.getvalue()
@@ -1232,10 +1235,28 @@ class TestEncodingLessType1Subsetting:
 
         assert result.fonts_subsetted == []
         assert any(
-            "built-in encoding unresolved" in skipped
+            "built-in encoding not subsettable" in skipped
             for skipped in result.fonts_skipped
         )
         assert "+" not in str(font_obj.BaseFont)
+
+    def test_skips_program_with_custom_builtin_encoding(self):
+        """fontTools would reset the custom Encoding to StandardEncoding."""
+        encoding = [".notdef"] * 256
+        encoding[0x41] = "germandbls"
+        font_data = _make_standard_encoded_cff_otf_data(encoding)
+
+        result, font_obj = _subset_encoding_less_type1(
+            font_data,
+            b"BT /F1 12 Tf <41> Tj ET",
+        )
+
+        assert result.fonts_subsetted == []
+        assert any(
+            "built-in encoding not subsettable" in skipped
+            for skipped in result.fonts_skipped
+        )
+        assert font_obj.FontDescriptor.FontFile3.read_bytes() == font_data
 
 
 class TestFindFontFile:
