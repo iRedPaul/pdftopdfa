@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import functools
+import itertools
 import logging
 import math
 import re
@@ -33,10 +34,12 @@ from pdfminer.encodingdb import EncodingDB, name2unicode
 from pdfminer.fontmetrics import FONT_METRICS
 from pdfminer.layout import LTChar
 from pdfminer.pdfdevice import PDFTextDevice
+from pdfminer.pdfdocument import PDFDocument
 from pdfminer.pdffont import PDFFont, PDFSimpleFont
 from pdfminer.pdfinterp import PDFPageInterpreter, PDFResourceManager
-from pdfminer.pdfpage import PDFPage
-from pdfminer.pdftypes import resolve1
+from pdfminer.pdfpage import LITERAL_PAGE, PDFPage
+from pdfminer.pdfparser import PDFParser
+from pdfminer.pdftypes import PDFObjRef, resolve1
 from pdfminer.psparser import literal_name
 from PIL import Image, ImageDraw
 from pydantic import BaseModel
@@ -86,6 +89,10 @@ _OCRMYPDF_PAGE_RASTER = "rasterize.png"
 # raster pixels off; smaller offsets come from rounding the raster size.
 _TEXT_MASK_TOLERANCE_PIXELS = 2.0
 _PIXEL_COMPARISON_ROWS = 256
+# pdfminer never repairs these fonts; any other subtype may be a simple font.
+_NON_REPAIRABLE_FONT_SUBTYPES = frozenset({pikepdf.Name.Type0, pikepdf.Name.Type3})
+# FontDescriptor flag bit 6 marks a font that uses the standard Latin set.
+_NONSYMBOLIC_FONT_FLAG = 1 << 5
 # Space advances from Adobe's Symbol and ZapfDingbats AFM files.
 _SYMBOLIC_STANDARD_SPACE_WIDTHS = {"Symbol": 250.0, "ZapfDingbats": 278.0}
 
@@ -2231,6 +2238,23 @@ def _explicit_widths(spec: Mapping[str, object]) -> dict[int, float]:
     return explicit
 
 
+def _pdfium_encoding_name(spec: Mapping[str, object]) -> str:
+    """Return the encoding PDFium renders a font without /Encoding through.
+
+    PDFium uses StandardEncoding for the non-symbolic standard Type1 fonts and
+    for TrueType fonts flagged non-symbolic. For other TrueType fonts it maps
+    codes through its substitute font's own tables, which no encoding matches;
+    those keep pdfminer's WinAnsiEncoding default.
+    """
+    if literal_name(resolve1(spec.get("Subtype"))) != "TrueType":
+        return "StandardEncoding"
+    descriptor = resolve1(spec.get("FontDescriptor"))
+    flags = resolve1(descriptor.get("Flags")) if isinstance(descriptor, dict) else None
+    if isinstance(flags, int) and flags & _NONSYMBOLIC_FONT_FLAG:
+        return "StandardEncoding"
+    return "WinAnsiEncoding"
+
+
 class _StandardFontResourceManager(PDFResourceManager):
     """Give text masking the glyph widths that OCRmyPDF's pdfminer patch drops.
 
@@ -2247,8 +2271,9 @@ class _StandardFontResourceManager(PDFResourceManager):
 
     def __init__(self) -> None:
         super().__init__(caching=True)
-        # Maps each font's id to the font and its /Widths advances. Holding the
-        # fonts keeps their ids unique while the page is analyzed.
+        # Maps each font's id to the font and the advances PDFium uses instead
+        # of the built-in widths. Holding the fonts keeps their ids unique
+        # while the page is analyzed.
         self.repaired_fonts: dict[int, tuple[PDFFont, dict[int, float]]] = {}
 
     def get_font(self, objid: object, spec: Mapping[str, object]) -> PDFFont:
@@ -2261,17 +2286,29 @@ class _StandardFontResourceManager(PDFResourceManager):
             and "Encoding" not in spec
             and basefont in FONT_METRICS
         ):
+            # char_width tries integer codes before characters. New dicts keep
+            # pdfminer's shared metrics table unchanged.
+            advances: dict[int, float] = {}
+            encoding_name = None
             if basefont in _SYMBOLIC_STANDARD_SPACE_WIDTHS:
-                # char_width tries integer codes before characters. A new dict
-                # keeps pdfminer's shared metrics table unchanged.
                 font.widths = font.widths | _symbolic_standard_widths(basefont)
             else:
-                # These are pdfminer's defaults before OCRmyPDF's patch runs.
-                subtype = literal_name(resolve1(spec.get("Subtype")))
-                font.cid2unicode = EncodingDB.get_encoding(
-                    "WinAnsiEncoding" if subtype == "TrueType" else "StandardEncoding"
-                )
-            advances = {
+                encoding_name = _pdfium_encoding_name(spec)
+                font.cid2unicode = EncodingDB.get_encoding(encoding_name)
+            if encoding_name == "StandardEncoding":
+                # PDFium draws a code StandardEncoding leaves undefined with the
+                # glyph of the same Latin-1 code point, advanced by the space.
+                encoding = font.cid2unicode
+                undefined = [code for code in range(256) if code not in encoding]
+                space_width = font.widths.get(" ")
+                font.widths = font.widths | {
+                    code: font.widths[chr(code)]
+                    for code in undefined
+                    if chr(code) in font.widths
+                }
+                if space_width is not None:
+                    advances = dict.fromkeys(undefined, space_width * font.hscale)
+            advances |= {
                 code: width * font.hscale
                 for code, width in _explicit_widths(spec).items()
             }
@@ -2333,6 +2370,86 @@ class _RepairedGlyphDevice(PDFTextDevice):
         return advance * fontsize * scaling
 
 
+def _may_need_font_repair(font: object) -> bool:
+    """Return whether pdfminer could treat a font as an unencoded standard font.
+
+    This is a superset of the fonts ``_StandardFontResourceManager`` repairs.
+    """
+    if not isinstance(font, pikepdf.Dictionary):
+        return False
+    subtype = font.get("/Subtype")
+    base_font = font.get("/BaseFont")
+    return (
+        subtype not in _NON_REPAIRABLE_FONT_SUBTYPES
+        and "/Encoding" not in font
+        and "/ToUnicode" not in font
+        and isinstance(base_font, pikepdf.Name)
+        and str(base_font).removeprefix("/") in FONT_METRICS
+    )
+
+
+def _inherited_page_attribute(page: pikepdf.Object, key: str) -> object:
+    """Return a page attribute, inherited from the page tree if needed."""
+    node: object = page
+    seen: set[tuple[int, int]] = set()
+    while isinstance(node, pikepdf.Dictionary):
+        if key in node:
+            return node[key]
+        if node.is_indirect:
+            if node.objgen in seen:
+                break
+            seen.add(node.objgen)
+        node = node.get("/Parent")
+    return None
+
+
+def _page_may_need_font_repair(page: pikepdf.Object) -> bool:
+    """Return whether a page or its Form XObjects use a font needing repair."""
+    pending = [_inherited_page_attribute(page, "/Resources")]
+    seen: set[tuple[int, int]] = set()
+    while pending:
+        resources = pending.pop()
+        if not isinstance(resources, pikepdf.Dictionary):
+            continue
+        fonts = resources.get("/Font")
+        if isinstance(fonts, pikepdf.Dictionary) and any(
+            _may_need_font_repair(font) for font in fonts.values()
+        ):
+            return True
+        xobjects = resources.get("/XObject")
+        if not isinstance(xobjects, pikepdf.Dictionary):
+            continue
+        for xobject in xobjects.values():
+            if not isinstance(xobject, pikepdf.Stream) or xobject.objgen in seen:
+                continue
+            seen.add(xobject.objgen)
+            if xobject.get("/Subtype") == pikepdf.Name.Form:
+                pending.append(xobject.get("/Resources"))
+    return False
+
+
+def _pdfminer_page(document: PDFDocument, objid: int) -> PDFPage | None:
+    """Return a page by object number without walking the page tree."""
+    attrs = resolve1(document.getobj(objid))
+    if not isinstance(attrs, dict) or attrs.get("Type") is not LITERAL_PAGE:
+        return None
+    attrs = dict(attrs)
+    node = attrs
+    visited = {objid}
+    while (parent := node.get("Parent")) is not None:
+        if isinstance(parent, PDFObjRef):
+            if parent.objid in visited:
+                break
+            visited.add(parent.objid)
+        node = resolve1(parent)
+        if not isinstance(node, dict):
+            break
+        for key in PDFPage.INHERITABLE_ATTRS:
+            if key in node:
+                attrs.setdefault(key, node[key])
+    return PDFPage(document, objid, attrs, None)
+
+
 def _repaired_font_glyphs(page: PageContext) -> list[tuple[_TextArea, bool]]:
     """Return boxes and visibility of glyphs missing from OCRmyPDF's text areas.
 
@@ -2342,8 +2459,21 @@ def _repaired_font_glyphs(page: PageContext) -> list[tuple[_TextArea, bool]]:
     rsrcmgr = _StandardFontResourceManager()
     device = _RepairedGlyphDevice(rsrcmgr)
     try:
+        # A pikepdf check keeps pdfminer off pages without affected fonts, and
+        # the object number spares a page tree walk per page.
+        with pikepdf.open(page.origin) as pdf:
+            if page_index >= len(pdf.pages):
+                raise OCRError(f"OCR page {page_index + 1} is missing for text masking")
+            page_object = pdf.pages[page_index].obj
+            if not _page_may_need_font_repair(page_object):
+                return []
+            objid = page_object.objgen[0]
         with Path(page.origin).open("rb") as file:
-            pdf_page = next(PDFPage.get_pages(file, pagenos=(page_index,)), None)
+            document = PDFDocument(PDFParser(file))
+            pdf_page = _pdfminer_page(document, objid) if objid else None
+            if pdf_page is None:
+                pages = PDFPage.create_pages(document)
+                pdf_page = next(itertools.islice(pages, page_index, None), None)
             if pdf_page is None:
                 raise OCRError(f"OCR page {page_index + 1} is missing for text masking")
             PDFPageInterpreter(rsrcmgr, device).process_page(pdf_page)

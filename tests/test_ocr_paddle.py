@@ -2402,18 +2402,49 @@ def test_text_mask_adds_exactly_the_text_areas_ocrmypdf_misses(
             Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.ZapfDingbats),
             b"! !4",
         ),
+        (
+            Dictionary(
+                Type=Name.Font,
+                Subtype=Name.TrueType,
+                BaseFont=Name.Arial,
+                FontDescriptor=Dictionary(
+                    Type=Name.FontDescriptor,
+                    FontName=Name.Arial,
+                    Flags=32,
+                    FontBBox=Array([-665, -325, 2000, 1040]),
+                    ItalicAngle=0,
+                    Ascent=905,
+                    Descent=-212,
+                    CapHeight=716,
+                    StemV=80,
+                ),
+            ),
+            # 0xD0 is emdash in StandardEncoding but Eth in WinAnsiEncoding.
+            b"A\xd0B",
+        ),
+        # StandardEncoding leaves 0xFC and 0xE4 undefined.
+        (_helvetica(encoded=False), b"G\xfc\xe4n"),
     ],
-    ids=["narrow-widths", "wide-widths", "symbol", "zapfdingbats"],
+    ids=[
+        "narrow-widths",
+        "wide-widths",
+        "symbol",
+        "zapfdingbats",
+        "nonsymbolic-truetype",
+        "undefined-standard-codes",
+    ],
 )
 def test_repaired_glyph_boxes_match_pdfium_layout(
     tmp_path: Path,
     font: Dictionary,
     text: bytes,
 ) -> None:
-    """Each mask box starts where PDFium draws the glyph and covers its cell.
+    """Each mask box starts where PDFium places the glyph and covers its ink.
 
-    PDFium advances by /Widths but draws each glyph at its built-in width, and
-    Symbol and ZapfDingbats use their own built-in encodings.
+    PDFium advances by /Widths but draws each glyph at its built-in width. It
+    reads Symbol and ZapfDingbats through their own encodings, non-symbolic
+    fonts through StandardEncoding, and draws codes StandardEncoding leaves
+    undefined as Latin-1 glyphs advanced by the space width.
     """
     pdfium = pytest.importorskip("pypdfium2")
     input_path = tmp_path / "font.pdf"
@@ -2431,18 +2462,100 @@ def test_repaired_glyph_boxes_match_pdfium_layout(
             pageinfo=PdfInfo(input_path, detailed_analysis=True)[0],
         )
     )
+    scale = 4
     with pdfium.PdfDocument(input_path) as document:
         text_page = document[0].get_textpage()
         cells = [
             text_page.get_charbox(index, loose=True)
             for index in range(text_page.count_chars())
         ]
+        raster = np.asarray(document[0].render(scale=scale).to_pil().convert("L"))
 
     assert len(glyphs) == len(cells) == len(text)
     for (box, _visible), cell in zip(glyphs, cells, strict=True):
+        # Each glyph starts where PDFium places it and spans its cell.
         assert box[0] == pytest.approx(cell[0], abs=0.01)
-        # PDFium's substitute fonts differ slightly from the AFM widths.
-        assert box[2] == pytest.approx(cell[2], abs=1.0)
+        assert box[2] >= cell[2] - 1.0
+    # PDFium's substitute fonts differ slightly from the AFM widths.
+    text_end = max(cell[2] for cell in cells)
+    assert max(box[2] for box, _visible in glyphs) <= text_end + 1.0
+    # Every inked column lies in a mask box, also where glyphs overlap.
+    inked_columns = (np.flatnonzero((raster < 128).any(axis=0)) + 0.5) / scale
+    assert inked_columns.size
+    for column in inked_columns:
+        assert any(box[0] - 0.5 <= column <= box[2] + 0.5 for box, _ in glyphs)
+
+
+def test_repaired_font_glyphs_read_page_without_walking_page_tree(
+    tmp_path: Path,
+) -> None:
+    """The page is found by object number and inherits its /Resources."""
+    # Written by hand: qpdf copies inherited attributes onto pages on save.
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3"
+        b" /MediaBox [0 0 200 100]"
+        b" /Resources << /Font << /F1 << /Type /Font /Subtype /Type1"
+        b" /BaseFont /Helvetica >> >> >> >>",
+    ]
+    contents = [b"BT /F1 12 Tf 20 50 Td (Page %d) Tj ET" % index for index in range(3)]
+    objects += [
+        b"<< /Type /Page /Parent 2 0 R /Contents %d 0 R >>" % (6 + index)
+        for index in range(3)
+    ]
+    objects += [
+        b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content)
+        for content in contents
+    ]
+    data = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(data))
+        data += b"%d 0 obj\n%s\nendobj\n" % (number, body)
+    xref = len(data)
+    data += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    data += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    data += b"trailer\n<< /Size %d /Root 1 0 R >>\n" % (len(objects) + 1)
+    data += b"startxref\n%d\n%%%%EOF\n" % xref
+    input_path = tmp_path / "inherited.pdf"
+    input_path.write_bytes(data)
+
+    with patch.object(
+        ocr_paddle.PDFPage,
+        "create_pages",
+        side_effect=AssertionError("page tree walked"),
+    ):
+        glyphs = ocr_paddle._repaired_font_glyphs(
+            SimpleNamespace(origin=input_path, pageinfo=SimpleNamespace(pageno=2))
+        )
+
+    assert len(glyphs) == len(b"Page 2")
+
+
+def test_repaired_font_glyphs_skip_pages_without_affected_fonts(
+    tmp_path: Path,
+) -> None:
+    input_path = tmp_path / "encoded.pdf"
+    with Pdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(200, 100))
+        page.obj[Name.Resources] = Dictionary(
+            Font=Dictionary(F1=_helvetica(encoded=True))
+        )
+        page.obj[Name.Contents] = pdf.make_stream(
+            b"BT /F1 12 Tf 20 50 Td (Encoded) Tj ET"
+        )
+        pdf.save(input_path)
+
+    with patch.object(
+        ocr_paddle,
+        "PDFPageInterpreter",
+        side_effect=AssertionError("page interpreted"),
+    ):
+        glyphs = ocr_paddle._repaired_font_glyphs(
+            SimpleNamespace(origin=input_path, pageinfo=SimpleNamespace(pageno=0))
+        )
+
+    assert glyphs == []
 
 
 def test_high_native_dpi_is_capped_before_real_rasterization(
