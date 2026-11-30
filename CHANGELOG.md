@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.10.2] - 2026-11-30
+
+### Bug Fixes
+
+- Mask visible native text before mixed-content, forced, and supplementary OCR to prevent duplicate text, including on pages with non-default `/UserUnit` values
+- Match PDFium's glyph encodings and advances for standard-font OCR masks, and use direct page lookup to avoid repeated page-tree scans
+- Preserve built-in Type1 and OpenType CFF glyph encodings when embedding, subsetting, or generating ToUnicode maps for fonts without an explicit PDF encoding
+- Preserve encoded glyphs and their widths when existing ToUnicode entries lack a usable glyph name, including multi-character mappings
+- Exclude lxml 6.2.1 to keep installation working on Windows with Python 3.14
+
+### Documentation
+
+- Document native text masking in mixed-content and forced OCR
+
+### CI / Build
+
+- Update GitHub Actions to Node.js 24 releases and run ARM64 macOS tests on `macos-latest`
+- Pin validation jobs to Temurin 25.0.5.1+2 and veraPDF 1.30.4
+- Use forkserver or spawn for corpus-test workers to avoid forking from a multithreaded process
+
 ## [0.10.1] - 2026-11-16
 
 ### Bug Fixes
