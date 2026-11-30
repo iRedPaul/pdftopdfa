@@ -400,7 +400,6 @@ def sanitize_for_pdfa(
     )
     result["tt_symbolic_flag_set"] = tt_enc_result.get("tt_symbolic_flag_set", 0)
     result["tt_symbolic_cmap_added"] = tt_enc_result.get("tt_symbolic_cmap_added", 0)
-    result["type1_encoding_added"] = tt_enc_result.get("type1_encoding_added", 0)
 
     # Ensure .notdef glyph in all embedded fonts (ISO 19005-2, 6.3.3)
     # Must run BEFORE width validation — adds .notdef which changes font programs

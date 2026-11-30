@@ -43,6 +43,7 @@ from .subsetter import (
     _resolve_truetype_font_encoding,
 )
 from .tounicode import (
+    UnicodeValue,
     build_identity_unicode_mapping,
     fill_tounicode_gaps_with_pua,
     filter_invalid_unicode_values,
@@ -72,6 +73,22 @@ if TYPE_CHECKING:
     from fontTools.ttLib import TTFont
 
 logger = logging.getLogger(__name__)
+
+
+def _build_legacy_uv2agl() -> dict[int, str]:
+    """Map code points to legacy AGL names, for those AGLFN omits.
+
+    StandardEncoding's fi and fl ligatures, for example, have only legacy
+    names. Sorting keeps the choice among duplicate names deterministic.
+    """
+    mapping: dict[int, str] = {}
+    for glyph_name, code_points in sorted(LEGACY_AGL2UV.items()):
+        if len(code_points) == 1:
+            mapping.setdefault(code_points[0], glyph_name)
+    return mapping
+
+
+_LEGACY_UV2AGL = _build_legacy_uv2agl()
 
 _LATIN_CIDFONT_SYSTEM_ALIASES = {
     "Arial": "ArialMT",
@@ -122,6 +139,19 @@ def _is_non_pua_unicode_scalar(value: int) -> bool:
         and not 0xF0000 <= value <= 0xFFFFD
         and not 0x100000 <= value <= 0x10FFFD
     )
+
+
+def _opentype_cff_table(font_data: bytes) -> bytes | None:
+    """Return the raw CFF table of an OpenType font program, if it has one."""
+    from fontTools.ttLib import TTFont
+
+    try:
+        with TTFont(BytesIO(font_data), lazy=True) as tt_font:
+            if "CFF " not in tt_font.reader:
+                return None
+            return bytes(tt_font.reader["CFF "])
+    except Exception:
+        return None
 
 
 def _cidfont_replacement_warning(base_name: str) -> str:
@@ -1318,15 +1348,26 @@ class FontEmbedder:
         those byte codes mapped to the same Unicode text, otherwise rendered
         output changes even if the replacement font is metrically compatible.
         """
-        code_to_unicode = self._get_existing_simple_font_mapping(font_obj)
-        if not code_to_unicode:
+        encoding_mapping = self._get_existing_simple_font_encoding_mapping(font_obj)
+        tounicode_mapping = self._get_existing_simple_font_tounicode(font_obj)
+        # ToUnicode overrides the encoding only for codes it explicitly maps.
+        text_mapping: dict[int, UnicodeValue] = encoding_mapping | tounicode_mapping
+        if not text_mapping:
             return None
 
-        code_to_glyph_name = self._build_glyph_names_from_unicode_map(code_to_unicode)
+        # The replacement selects glyphs by name. A ToUnicode value without a
+        # single named scalar, such as a ligature written as two letters,
+        # keeps the glyph its encoding selects; the ToUnicode keeps its text.
+        glyph_mapping = encoding_mapping | {
+            code: value
+            for code, value in tounicode_mapping.items()
+            if isinstance(value, int) and self._agl_glyph_name(value) is not None
+        }
+        code_to_glyph_name = self._build_glyph_names_from_unicode_map(glyph_mapping)
         if not code_to_glyph_name:
             return None
 
-        widths = self._build_widths_from_unicode_map(tt_font, code_to_unicode)
+        widths = self._build_widths_from_unicode_map(tt_font, glyph_mapping)
         if widths is None:
             return None
 
@@ -1334,35 +1375,39 @@ class FontEmbedder:
             code_to_glyph_name,
             base_encoding=Name.WinAnsiEncoding,
         )
-        to_unicode_data = generate_tounicode_cmap_data(code_to_unicode)
+        to_unicode_data = generate_tounicode_cmap_data(text_mapping)
         return widths, encoding, to_unicode_data
 
-    def _get_existing_simple_font_mapping(
+    @staticmethod
+    def _get_existing_simple_font_tounicode(
+        font_obj: pikepdf.Object,
+    ) -> dict[int, UnicodeValue]:
+        """Return the one-byte entries of a simple font's ToUnicode CMap."""
+        tounicode = font_obj.get("/ToUnicode")
+        if tounicode is None:
+            return {}
+        try:
+            tounicode = _resolve_indirect(tounicode)
+            mapping = parse_tounicode_cmap_sequences(bytes(tounicode.read_bytes()))
+        except Exception:
+            logger.debug("Could not parse existing ToUnicode for font refresh")
+            return {}
+        return {
+            int.from_bytes(code, "big"): (
+                sequence[0] if len(sequence) == 1 else tuple(sequence)
+            )
+            for code, sequence in mapping.items()
+            if sequence and int.from_bytes(code, "big") <= 255
+        }
+
+    def _get_existing_simple_font_encoding_mapping(
         self,
         font_obj: pikepdf.Object,
     ) -> dict[int, int]:
-        """Return the current simple font's code-to-Unicode mapping."""
-        tounicode_mapping: dict[int, int] = {}
-        tounicode = font_obj.get("/ToUnicode")
-        if tounicode is not None:
-            try:
-                tounicode = _resolve_indirect(tounicode)
-                mapping = parse_tounicode_cmap_sequences(bytes(tounicode.read_bytes()))
-                if mapping:
-                    # The preserved encoding requires one Unicode scalar per code.
-                    if any(len(sequence) != 1 for sequence in mapping.values()):
-                        return {}
-                    tounicode_mapping = {
-                        int.from_bytes(code, "big"): sequence[0]
-                        for code, sequence in mapping.items()
-                        if int.from_bytes(code, "big") <= 255
-                    }
-            except Exception:
-                logger.debug("Could not parse existing ToUnicode for font refresh")
-
+        """Return the code-to-Unicode mapping of a simple font's encoding."""
         encoding = font_obj.get("/Encoding")
         if encoding is None:
-            return tounicode_mapping
+            return self._implicit_type1_encoding_mapping(font_obj)
 
         encoding_mapping: dict[int, int] = {}
         if isinstance(encoding, pikepdf.Name):
@@ -1378,18 +1423,116 @@ class FontEmbedder:
                 encoding_mapping = generate_tounicode_from_encoding_dict(encoding)
             except Exception:
                 logger.debug("Could not derive encoding mapping for font refresh")
+        return encoding_mapping
 
-        # ToUnicode overrides the encoding only for codes it explicitly maps.
-        return encoding_mapping | tounicode_mapping
+    @classmethod
+    def _implicit_type1_encoding_mapping(
+        cls,
+        font_obj: pikepdf.Object,
+    ) -> dict[int, int]:
+        """Return the code mapping of a non-symbolic Type1 font without /Encoding.
+
+        Such a font uses the built-in encoding of its font program, which is
+        StandardEncoding for the non-symbolic Standard-14 fonts (ISO 32000-1,
+        9.6.6.1). Reading these codes as WinAnsiEncoding would change their
+        meaning, for example 0xFB from germandbls to ucircumflex. TrueType and
+        symbolic fonts return no mapping and keep their previous handling.
+
+        Codes the built-in encoding leaves undefined keep their WinAnsi
+        meaning: the replacement Encoding is based on WinAnsiEncoding, so this
+        keeps its glyphs and the generated ToUnicode CMap consistent.
+        """
+        subtype = font_obj.get("/Subtype")
+        if subtype is None or _safe_str(subtype) not in ("/Type1", "/MMType1"):
+            return {}
+        if is_symbolic_font(font_obj):
+            return {}
+        program_mapping = cls._type1_program_encoding_mapping(font_obj)
+        # Replacement encodings need one Unicode scalar per code.
+        mapping = {
+            code: value
+            for code, value in program_mapping.items()
+            if isinstance(value, int) and code <= 255
+        }
+        if not mapping:
+            mapping = generate_tounicode_for_standard_encoding()
+        return generate_tounicode_for_winansi() | mapping
 
     @staticmethod
+    def _type1_program_encoding_mapping(
+        font_obj: pikepdf.Object,
+    ) -> dict[int, int | tuple[int, ...]]:
+        """Return the code mapping of an embedded Type1 or CFF font program.
+
+        Returns an empty mapping when no program is embedded or it cannot be
+        parsed.
+        """
+        descriptor = font_obj.get("/FontDescriptor")
+        if descriptor is None:
+            return {}
+        descriptor = _resolve_indirect(descriptor)
+        if not isinstance(descriptor, Dictionary):
+            return {}
+
+        font_file = descriptor.get("/FontFile")
+        if font_file is not None:
+            font_file = _resolve_indirect(font_file)
+            if isinstance(font_file, Stream):
+                try:
+                    mapping = generate_tounicode_from_type1_program(
+                        bytes(font_file.read_bytes())
+                    )
+                except Exception:
+                    mapping = {}
+                if mapping:
+                    return mapping
+
+        font_file3 = descriptor.get("/FontFile3")
+        if font_file3 is None:
+            return {}
+        font_file3 = _resolve_indirect(font_file3)
+        if not isinstance(font_file3, Stream):
+            return {}
+        try:
+            cff_data = bytes(font_file3.read_bytes())
+        except Exception:
+            return {}
+        program_subtype = _safe_str(font_file3.get("/Subtype"))
+        if program_subtype == "/OpenType":
+            # A Type1 font dictionary selects glyphs through the CFF table of
+            # an OpenType program, not through its cmap.
+            cff_data = _opentype_cff_table(cff_data)
+        elif program_subtype != "/Type1C":
+            return {}
+        if cff_data is None:
+            return {}
+        cff_font_name = descriptor.get("/FontName")
+        if cff_font_name is None:
+            cff_font_name = font_obj.get("/BaseFont")
+        selected_name = (
+            _safe_str(cff_font_name).removeprefix("/")
+            if cff_font_name is not None
+            else None
+        )
+        try:
+            return generate_tounicode_from_cff_program(cff_data, selected_name)
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _agl_glyph_name(unicode_val: int) -> str | None:
+        """Return the Adobe Glyph List name of a Unicode scalar, if it has one."""
+        return UV2AGL.get(unicode_val) or _LEGACY_UV2AGL.get(unicode_val)
+
+    @classmethod
     def _build_glyph_names_from_unicode_map(
+        cls,
         code_to_unicode: dict[int, int],
     ) -> dict[int, str]:
         """Build a Differences map from Unicode values using AGL names."""
         code_to_glyph_name: dict[int, str] = {}
         for code, unicode_val in code_to_unicode.items():
-            glyph_name = UV2AGL.get(unicode_val)
+            glyph_name = cls._agl_glyph_name(unicode_val)
             if glyph_name is not None:
                 code_to_glyph_name[code] = glyph_name
         return code_to_glyph_name
@@ -1569,46 +1712,7 @@ class FontEmbedder:
             # program is unavailable or cannot be parsed. Fill any remaining
             # gaps with PUA codepoints for complete PDF/A coverage.
             if subtype_name in ("/Type1", "/MMType1"):
-                descriptor = font_obj.get("/FontDescriptor")
-                if descriptor is not None:
-                    descriptor = _resolve_indirect(descriptor)
-                    if isinstance(descriptor, Dictionary):
-                        font_file = descriptor.get("/FontFile")
-                        if font_file is not None:
-                            font_file = _resolve_indirect(font_file)
-                            if isinstance(font_file, Stream):
-                                try:
-                                    code_to_unicode = (
-                                        generate_tounicode_from_type1_program(
-                                            bytes(font_file.read_bytes())
-                                        )
-                                    )
-                                except Exception:
-                                    pass
-                        font_file3 = descriptor.get("/FontFile3")
-                        if not code_to_unicode and font_file3 is not None:
-                            font_file3 = _resolve_indirect(font_file3)
-                            if (
-                                isinstance(font_file3, Stream)
-                                and _safe_str(font_file3.get("/Subtype")) == "/Type1C"
-                            ):
-                                try:
-                                    cff_font_name = descriptor.get("/FontName")
-                                    if cff_font_name is None:
-                                        cff_font_name = font_obj.get("/BaseFont")
-                                    selected_name = (
-                                        _safe_str(cff_font_name).removeprefix("/")
-                                        if cff_font_name is not None
-                                        else None
-                                    )
-                                    code_to_unicode = (
-                                        generate_tounicode_from_cff_program(
-                                            bytes(font_file3.read_bytes()),
-                                            selected_name,
-                                        )
-                                    )
-                                except Exception:
-                                    pass
+                code_to_unicode = self._type1_program_encoding_mapping(font_obj)
             if not code_to_unicode:
                 code_to_unicode = generate_tounicode_for_standard_encoding()
             first_char = 0

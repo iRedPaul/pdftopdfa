@@ -7353,3 +7353,169 @@ class TestNotdefRemovalGuard:
         assert result.skipped and result.validation_failed
         assert not result.target_produced
         assert (tmp_path / "output.pdf").read_bytes() == source.read_bytes()
+
+
+@pytest.mark.parametrize("level", ["2b", "2u", "3a"])
+def test_encoding_less_standard_font_keeps_standard_encoding_text(
+    tmp_path: Path,
+    level: str,
+) -> None:
+    """Replacing a bare Type1 Standard-14 font keeps its StandardEncoding text.
+
+    Without /Encoding the font uses StandardEncoding. Its replacement must not
+    read the codes as WinAnsiEncoding, which would render "Straße" as "Straûe".
+    """
+    from pdftopdfa.fonts.subsetter import _resolve_simple_font_encoding
+    from pdftopdfa.fonts.tounicode import parse_tounicode_cmap
+
+    source = tmp_path / "bare-helvetica.pdf"
+    output = tmp_path / f"bare-helvetica-{level}.pdf"
+    with pikepdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(400, 200))
+        font = pdf.make_indirect(
+            Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica)
+        )
+        page.obj["/Resources"] = Dictionary(Font=Dictionary(F1=font))
+        page.obj["/Contents"] = pdf.make_stream(
+            b"BT /F1 14 Tf 20 100 Td (Stra\xfbe \xb7 it\047s \xaene \xd0) Tj ET"
+        )
+        pdf.save(source)
+
+    result = convert_to_pdfa(source, output, level=level)
+
+    assert result.success is True
+    assert result.target_produced is True
+    expected = {
+        0x27: ("quoteright", 0x2019),
+        0xAE: ("fi", 0xFB01),
+        0xB7: ("bullet", 0x2022),
+        0xD0: ("emdash", 0x2014),
+        0xFB: ("germandbls", 0x00DF),
+    }
+    with pikepdf.open(output) as pdf:
+        font = resolve_indirect(pdf.pages[0].Resources.Font.F1)
+        assert font.Subtype == Name.TrueType
+        encoding = _resolve_simple_font_encoding(font)
+        mapping = parse_tounicode_cmap(resolve_indirect(font.ToUnicode).read_bytes())
+    for code, (glyph_name, unicode_value) in expected.items():
+        assert encoding[code] == glyph_name
+        assert mapping[code] == unicode_value
+
+
+def _standard_encoded_type1c_program() -> bytes:
+    """Return a CFF program whose built-in encoding is StandardEncoding.
+
+    It also contains the glyphs WinAnsiEncoding assigns to the same codes, so
+    reading the codes as WinAnsiEncoding would visibly change the rendering.
+    """
+    from fontTools.fontBuilder import FontBuilder
+    from fontTools.pens.t2CharStringPen import T2CharStringPen
+    from fontTools.ttLib import TTFont
+
+    shapes = {
+        ".notdef": [(50, 0, 450, 700)],
+        "space": [],
+        "S": [(50, 0, 450, 700)],
+        "germandbls": [(60, 0, 140, 720), (60, 640, 420, 720), (340, 0, 420, 720)],
+        "bullet": [(150, 200, 350, 400)],
+        "quoteright": [(100, 500, 180, 720)],
+        "ucircumflex": [(60, 0, 400, 450), (150, 550, 300, 700)],
+        "periodcentered": [(200, 280, 280, 360)],
+        "quotesingle": [(200, 500, 260, 720)],
+    }
+    builder = FontBuilder(1000, isTTF=False)
+    builder.setupGlyphOrder(list(shapes))
+    builder.setupCharacterMap({})
+    charstrings = {}
+    for glyph_name, rectangles in shapes.items():
+        pen = T2CharStringPen(500, None)
+        for x0, y0, x1, y1 in rectangles:
+            pen.moveTo((x0, y0))
+            pen.lineTo((x1, y0))
+            pen.lineTo((x1, y1))
+            pen.lineTo((x0, y1))
+            pen.closePath()
+        charstrings[glyph_name] = pen.getCharString()
+    builder.setupCFF("TestSans", {"FullName": "TestSans"}, charstrings, {})
+    builder.setupHorizontalMetrics({glyph_name: (500, 0) for glyph_name in shapes})
+    builder.setupHorizontalHeader(ascent=800, descent=-200)
+    builder.setupNameTable({"familyName": "TestSans", "styleName": "Regular"})
+    builder.setupOS2()
+    builder.setupPost()
+    data = BytesIO()
+    builder.save(data)
+    data.seek(0)
+    with TTFont(data) as font:
+        return font.reader["CFF "]
+
+
+@pytest.mark.parametrize("level", ["2b", "2u"])
+def test_embedded_type1_font_without_encoding_keeps_builtin_encoding(
+    tmp_path: Path,
+    level: str,
+) -> None:
+    """An embedded Type1 font without /Encoding keeps its built-in encoding.
+
+    Adding /WinAnsiEncoding would render StandardEncoding's germandbls,
+    bullet and quoteright as ucircumflex, periodcentered and quotesingle.
+    """
+    pypdfium2 = pytest.importorskip("pypdfium2")
+    from pdftopdfa.fonts.tounicode import parse_tounicode_cmap
+
+    source = tmp_path / "embedded-type1c.pdf"
+    output = tmp_path / f"embedded-type1c-{level}.pdf"
+    with pikepdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(200, 80))
+        program = pdf.make_stream(_standard_encoded_type1c_program())
+        program[Name.Subtype] = Name("/Type1C")
+        descriptor = Dictionary(
+            Type=Name.FontDescriptor,
+            FontName=Name("/TestSans"),
+            Flags=32,
+            FontBBox=Array([0, -200, 1000, 800]),
+            ItalicAngle=0,
+            Ascent=800,
+            Descent=-200,
+            CapHeight=700,
+            StemV=80,
+            FontFile3=pdf.make_indirect(program),
+        )
+        font = pdf.make_indirect(
+            Dictionary(
+                Type=Name.Font,
+                Subtype=Name.Type1,
+                BaseFont=Name("/TestSans"),
+                FirstChar=32,
+                LastChar=255,
+                Widths=Array([500] * 224),
+                FontDescriptor=pdf.make_indirect(descriptor),
+            )
+        )
+        page.obj["/Resources"] = Dictionary(Font=Dictionary(F1=font))
+        page.obj["/Contents"] = pdf.make_stream(
+            b"BT /F1 24 Tf 10 30 Td (S\xfb \xb7 \047) Tj ET"
+        )
+        pdf.save(source)
+
+    result = convert_to_pdfa(source, output, level=level)
+
+    assert result.success is True
+    assert result.target_produced is True
+    with pikepdf.open(output) as pdf:
+        font = resolve_indirect(pdf.pages[0].Resources.Font.F1)
+        assert "/Encoding" not in font
+        mapping = parse_tounicode_cmap(resolve_indirect(font.ToUnicode).read_bytes())
+    assert {code: mapping[code] for code in (0x27, 0xB7, 0xFB)} == {
+        0x27: 0x2019,
+        0xB7: 0x2022,
+        0xFB: 0x00DF,
+    }
+
+    def render(path: Path) -> Image.Image:
+        document = pypdfium2.PdfDocument(str(path))
+        try:
+            return document[0].render(scale=2).to_pil().convert("L")
+        finally:
+            document.close()
+
+    assert ImageChops.difference(render(source), render(output)).getbbox() is None

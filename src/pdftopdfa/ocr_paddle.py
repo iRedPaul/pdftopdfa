@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import functools
+import itertools
 import logging
 import math
 import re
@@ -13,7 +15,7 @@ import statistics
 import threading
 import unicodedata
 from argparse import SUPPRESS
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.metadata import version
@@ -28,6 +30,17 @@ from ocrmypdf.builtin_plugins import pypdfium as pypdfium_rasterizer
 from ocrmypdf.helpers import Resolution
 from ocrmypdf.hocrtransform import Baseline, BoundingBox, OcrClass, OcrElement
 from ocrmypdf.pluginspec import OcrEngine, OrientationConfidence
+from pdfminer.encodingdb import EncodingDB, name2unicode
+from pdfminer.fontmetrics import FONT_METRICS
+from pdfminer.layout import LTChar
+from pdfminer.pdfdevice import PDFTextDevice
+from pdfminer.pdfdocument import PDFDocument
+from pdfminer.pdffont import PDFFont, PDFSimpleFont
+from pdfminer.pdfinterp import PDFPageInterpreter, PDFResourceManager
+from pdfminer.pdfpage import LITERAL_PAGE, PDFPage
+from pdfminer.pdfparser import PDFParser
+from pdfminer.pdftypes import PDFObjRef, resolve1
+from pdfminer.psparser import literal_name
 from PIL import Image, ImageDraw
 from pydantic import BaseModel
 
@@ -42,6 +55,7 @@ from ._ocr_runtime import (
     validate_ocr_execution_provider,
 )
 from .exceptions import OCRError
+from .fonts.encodings import SYMBOL_ENCODING, ZAPFDINGBATS_ENCODING
 from .ocr import (
     _OCR_MANIFEST_SCHEMA_VERSION,
     _OCR_MAX_PAGE_RASTER_PIXELS,
@@ -57,6 +71,10 @@ if TYPE_CHECKING:
     import pluggy
     from ocrmypdf._jobcontext import PageContext
     from ocrmypdf._options import OcrOptions
+    from pdfminer.pdfcolor import PDFColorSpace
+    from pdfminer.pdfdevice import PDFTextSeq
+    from pdfminer.pdfinterp import PDFGraphicState, PDFTextState
+    from pdfminer.utils import Matrix
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +83,20 @@ _MIN_DESKEW_ANGLE = 0.05
 _MAX_DESKEW_ANGLE = 10.0
 _TEXT_DETECTION_LIMIT_SIDE_LEN = 1600
 _SPANNING_LINE_WIDTH_RATIO = 0.7
+# OCRmyPDF 17.8.1 stores the unmasked page raster of each OCR image here.
+_OCRMYPDF_PAGE_RASTER = "rasterize.png"
+# OCRmyPDF's text blanks are undone only when they land more than this many
+# raster pixels off; smaller offsets come from rounding the raster size.
+_TEXT_MASK_TOLERANCE_PIXELS = 2.0
+_PIXEL_COMPARISON_ROWS = 256
+# pdfminer never repairs these fonts; any other subtype may be a simple font.
+_NON_REPAIRABLE_FONT_SUBTYPES = frozenset({pikepdf.Name.Type0, pikepdf.Name.Type3})
+# FontDescriptor flag bit 6 marks a font that uses the standard Latin set.
+_NONSYMBOLIC_FONT_FLAG = 1 << 5
+# Space advances from Adobe's Symbol and ZapfDingbats AFM files.
+_SYMBOLIC_STANDARD_SPACE_WIDTHS = {"Symbol": 250.0, "ZapfDingbats": 278.0}
+
+_TextArea = tuple[float, float, float, float]
 
 
 @dataclass(frozen=True)
@@ -2160,17 +2192,337 @@ def rasterize_pdf_page(
     )
 
 
-def _mask_existing_text(page: PageContext, image: Image.Image) -> None:
-    """Blank every existing text area, including invisible text, in place.
+@functools.cache
+def _symbolic_standard_widths(basefont: str) -> dict[int, float]:
+    """Return the code-keyed built-in widths of Symbol or ZapfDingbats.
 
-    OCRmyPDF's redo mode masks only visible text. Supplementary OCR also masks
-    invisible text so that existing text layers are not recognized twice.
+    Both fonts select glyphs through their own built-in encodings, which
+    pdfminer's ``EncodingDB`` lacks. pdfminer keys its Symbol metrics by the
+    Unicode value of each glyph name and its ZapfDingbats metrics by the number
+    in each ``aN`` glyph name, so the ``a32`` entry hides the space width.
+    """
+    metrics = FONT_METRICS[basefont][1]
+    if basefont == "Symbol":
+        encoding, metric_key = SYMBOL_ENCODING, name2unicode
+    else:
+        encoding = ZAPFDINGBATS_ENCODING
+
+        def metric_key(glyph_name: str) -> str:
+            return chr(int(glyph_name.removeprefix("a")))
+
+    widths: dict[int, float] = {}
+    for code, glyph_name in encoding.items():
+        if glyph_name == "space":
+            widths[code] = _SYMBOLIC_STANDARD_SPACE_WIDTHS[basefont]
+            continue
+        try:
+            width = metrics.get(metric_key(glyph_name))
+        except (KeyError, ValueError):
+            continue
+        if width is not None:
+            widths[code] = float(width)
+    return widths
+
+
+def _explicit_widths(spec: Mapping[str, object]) -> dict[int, float]:
+    """Return the /Widths advances that PDFium uses instead of built-in ones."""
+    first_char = resolve1(spec.get("FirstChar", 0))
+    widths = resolve1(spec.get("Widths"))
+    if not isinstance(first_char, int) or not isinstance(widths, list):
+        return {}
+    explicit: dict[int, float] = {}
+    for code, width in enumerate(widths, start=first_char):
+        width = resolve1(width)
+        if 0 <= code <= 255 and isinstance(width, int | float):
+            explicit[code] = float(width)
+    return explicit
+
+
+def _pdfium_encoding_name(spec: Mapping[str, object]) -> str:
+    """Return the encoding PDFium renders a font without /Encoding through.
+
+    PDFium uses StandardEncoding for the non-symbolic standard Type1 fonts and
+    for TrueType fonts flagged non-symbolic. For other TrueType fonts it maps
+    codes through its substitute font's own tables, which no encoding matches;
+    those keep pdfminer's WinAnsiEncoding default.
+    """
+    if literal_name(resolve1(spec.get("Subtype"))) != "TrueType":
+        return "StandardEncoding"
+    descriptor = resolve1(spec.get("FontDescriptor"))
+    flags = resolve1(descriptor.get("Flags")) if isinstance(descriptor, dict) else None
+    if isinstance(flags, int) and flags & _NONSYMBOLIC_FONT_FLAG:
+        return "StandardEncoding"
+    return "WinAnsiEncoding"
+
+
+class _StandardFontResourceManager(PDFResourceManager):
+    """Give text masking the glyph widths that OCRmyPDF's pdfminer patch drops.
+
+    On import, OCRmyPDF replaces ``PDFSimpleFont.__init__`` process-wide so that
+    simple fonts with neither /Encoding nor /ToUnicode map no character codes.
+    pdfminer takes the widths of the standard 14 fonts and of its Arial,
+    CourierNew and TimesNewRoman aliases from built-in tables keyed by
+    character, ignoring /Widths. Without a character map those glyphs get zero
+    width, form no text box, and OCRmyPDF never blanks them. This private
+    manager gives exactly those fonts the advances PDFium renders with and
+    records them; the process-wide patch and OCRmyPDF's own analysis stay
+    untouched.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(caching=True)
+        # Maps each font's id to the font and the advances PDFium uses instead
+        # of the built-in widths. Holding the fonts keeps their ids unique
+        # while the page is analyzed.
+        self.repaired_fonts: dict[int, tuple[PDFFont, dict[int, float]]] = {}
+
+    def get_font(self, objid: object, spec: Mapping[str, object]) -> PDFFont:
+        font = super().get_font(objid, spec)
+        basefont = getattr(font, "basefont", None)
+        if (
+            isinstance(font, PDFSimpleFont)
+            and not font.cid2unicode
+            and not font.unicode_map
+            and "Encoding" not in spec
+            and basefont in FONT_METRICS
+        ):
+            # char_width tries integer codes before characters. New dicts keep
+            # pdfminer's shared metrics table unchanged.
+            advances: dict[int, float] = {}
+            encoding_name = None
+            if basefont in _SYMBOLIC_STANDARD_SPACE_WIDTHS:
+                font.widths = font.widths | _symbolic_standard_widths(basefont)
+            else:
+                encoding_name = _pdfium_encoding_name(spec)
+                font.cid2unicode = EncodingDB.get_encoding(encoding_name)
+            if encoding_name == "StandardEncoding":
+                # PDFium draws a code StandardEncoding leaves undefined with the
+                # glyph of the same Latin-1 code point, advanced by the space.
+                encoding = font.cid2unicode
+                undefined = [code for code in range(256) if code not in encoding]
+                space_width = font.widths.get(" ")
+                font.widths = font.widths | {
+                    code: font.widths[chr(code)]
+                    for code in undefined
+                    if chr(code) in font.widths
+                }
+                if space_width is not None:
+                    advances = dict.fromkeys(undefined, space_width * font.hscale)
+            advances |= {
+                code: width * font.hscale
+                for code, width in _explicit_widths(spec).items()
+            }
+            self.repaired_fonts[id(font)] = (font, advances)
+        return font
+
+
+class _RepairedGlyphDevice(PDFTextDevice):
+    """Collect page-space boxes of glyphs drawn with repaired standard fonts."""
+
+    def __init__(self, rsrcmgr: _StandardFontResourceManager) -> None:
+        super().__init__(rsrcmgr)
+        self._repaired_fonts = rsrcmgr.repaired_fonts
+        self._render_mode = 0
+        self.glyphs: list[tuple[_TextArea, bool]] = []
+
+    def render_string(
+        self,
+        textstate: PDFTextState,
+        seq: PDFTextSeq,
+        ncs: PDFColorSpace,
+        graphicstate: PDFGraphicState,
+    ) -> None:
+        self._render_mode = textstate.render
+        super().render_string(textstate, seq, ncs, graphicstate)
+
+    def render_char(
+        self,
+        matrix: Matrix,
+        font: PDFFont,
+        fontsize: float,
+        scaling: float,
+        rise: float,
+        cid: int,
+        ncs: PDFColorSpace,
+        graphicstate: PDFGraphicState,
+    ) -> float:
+        glyph_width = font.char_width(cid)
+        repaired = self._repaired_fonts.get(id(font))
+        advance = repaired[1].get(cid, glyph_width) if repaired else glyph_width
+        # Same glyph geometry as pdfminer's PDFLayoutAnalyzer.render_char.
+        # PDFium advances these glyphs by /Widths but draws each one at its
+        # built-in width, so the box spans the wider of the two.
+        glyph = LTChar(
+            matrix,
+            font,
+            fontsize,
+            scaling,
+            rise,
+            "",
+            max(glyph_width, advance),
+            font.char_disp(cid),
+            ncs,
+            graphicstate,
+        )
+        if repaired is not None:
+            # OCRmyPDF treats every render mode except 3 as visible text.
+            self.glyphs.append((glyph.bbox, self._render_mode != 3))
+        return advance * fontsize * scaling
+
+
+def _may_need_font_repair(font: object) -> bool:
+    """Return whether pdfminer could treat a font as an unencoded standard font.
+
+    This is a superset of the fonts ``_StandardFontResourceManager`` repairs.
+    """
+    if not isinstance(font, pikepdf.Dictionary):
+        return False
+    subtype = font.get("/Subtype")
+    base_font = font.get("/BaseFont")
+    return (
+        subtype not in _NON_REPAIRABLE_FONT_SUBTYPES
+        and "/Encoding" not in font
+        and "/ToUnicode" not in font
+        and isinstance(base_font, pikepdf.Name)
+        and str(base_font).removeprefix("/") in FONT_METRICS
+    )
+
+
+def _inherited_page_attribute(page: pikepdf.Object, key: str) -> object:
+    """Return a page attribute, inherited from the page tree if needed."""
+    node: object = page
+    seen: set[tuple[int, int]] = set()
+    while isinstance(node, pikepdf.Dictionary):
+        if key in node:
+            return node[key]
+        if node.is_indirect:
+            if node.objgen in seen:
+                break
+            seen.add(node.objgen)
+        node = node.get("/Parent")
+    return None
+
+
+def _page_may_need_font_repair(page: pikepdf.Object) -> bool:
+    """Return whether a page or its Form XObjects use a font needing repair."""
+    pending = [_inherited_page_attribute(page, "/Resources")]
+    seen: set[tuple[int, int]] = set()
+    while pending:
+        resources = pending.pop()
+        if not isinstance(resources, pikepdf.Dictionary):
+            continue
+        fonts = resources.get("/Font")
+        if isinstance(fonts, pikepdf.Dictionary) and any(
+            _may_need_font_repair(font) for font in fonts.values()
+        ):
+            return True
+        xobjects = resources.get("/XObject")
+        if not isinstance(xobjects, pikepdf.Dictionary):
+            continue
+        for xobject in xobjects.values():
+            if not isinstance(xobject, pikepdf.Stream) or xobject.objgen in seen:
+                continue
+            seen.add(xobject.objgen)
+            if xobject.get("/Subtype") == pikepdf.Name.Form:
+                pending.append(xobject.get("/Resources"))
+    return False
+
+
+def _pdfminer_page(document: PDFDocument, objid: int) -> PDFPage | None:
+    """Return a page by object number without walking the page tree."""
+    attrs = resolve1(document.getobj(objid))
+    if not isinstance(attrs, dict) or attrs.get("Type") is not LITERAL_PAGE:
+        return None
+    attrs = dict(attrs)
+    node = attrs
+    visited = {objid}
+    while (parent := node.get("Parent")) is not None:
+        if isinstance(parent, PDFObjRef):
+            if parent.objid in visited:
+                break
+            visited.add(parent.objid)
+        node = resolve1(parent)
+        if not isinstance(node, dict):
+            break
+        for key in PDFPage.INHERITABLE_ATTRS:
+            if key in node:
+                attrs.setdefault(key, node[key])
+    return PDFPage(document, objid, attrs, None)
+
+
+def _repaired_font_glyphs(page: PageContext) -> list[tuple[_TextArea, bool]]:
+    """Return boxes and visibility of glyphs missing from OCRmyPDF's text areas.
+
+    The boxes use pdfminer's page frame, like ``PageInfo.get_textareas``.
+    """
+    page_index = int(page.pageinfo.pageno)
+    rsrcmgr = _StandardFontResourceManager()
+    device = _RepairedGlyphDevice(rsrcmgr)
+    try:
+        # A pikepdf check keeps pdfminer off pages without affected fonts, and
+        # the object number spares a page tree walk per page.
+        with pikepdf.open(page.origin) as pdf:
+            if page_index >= len(pdf.pages):
+                raise OCRError(f"OCR page {page_index + 1} is missing for text masking")
+            page_object = pdf.pages[page_index].obj
+            if not _page_may_need_font_repair(page_object):
+                return []
+            objid = page_object.objgen[0]
+        with Path(page.origin).open("rb") as file:
+            document = PDFDocument(PDFParser(file))
+            pdf_page = _pdfminer_page(document, objid) if objid else None
+            if pdf_page is None:
+                pages = PDFPage.create_pages(document)
+                pdf_page = next(itertools.islice(pages, page_index, None), None)
+            if pdf_page is None:
+                raise OCRError(f"OCR page {page_index + 1} is missing for text masking")
+            PDFPageInterpreter(rsrcmgr, device).process_page(pdf_page)
+    except OCRError:
+        raise
+    except Exception as exc:
+        raise OCRError(
+            f"Could not locate existing text on OCR page {page_index + 1}: {exc}"
+        ) from exc
+    return device.glyphs
+
+
+def _text_areas(areas: Iterable[Iterable[object]] | None) -> list[_TextArea]:
+    boxes = []
+    for area in areas or ():
+        x0, y0, x1, y1 = (float(value) for value in area)
+        boxes.append((x0, y0, x1, y1))
+    return boxes
+
+
+def _ocrmypdf_mode(page: PageContext) -> str:
+    # ProcessingMode is a StrEnum, so its values compare equal to plain strings.
+    return str(getattr(getattr(page, "options", None), "mode", "") or "")
+
+
+def _ocrmypdf_masked_areas(page: PageContext) -> list[_TextArea]:
+    """Return the text areas OCRmyPDF blanked before ``filter_ocr_image`` ran.
+
+    This mirrors ``create_ocr_image`` in OCRmyPDF 17.8.1.
+    """
+    mode = _ocrmypdf_mode(page)
+    if mode == "force":
+        return []
+    visible = True if mode == "redo" else None
+    return _text_areas(page.pageinfo.get_textareas(visible=visible, corrupt=None))
+
+
+def _page_raster_scale(
+    page: PageContext,
+    image: Image.Image,
+) -> tuple[float, float, float, float]:
+    """Return raster pixels per PDF unit and the page size in pdfminer's frame.
 
     pdfminer reports text areas relative to the MediaBox origin with /Rotate
-    applied, which is the frame of the MediaBox raster. Supplementary runs
-    disable orientation correction and deskew, so only scaling and the y-axis
-    flip remain. The scale comes from the raster size: the raster ignores
-    /UserUnit, but the DPI that OCRmyPDF records on it includes /UserUnit.
+    applied, which is the frame of OCRmyPDF's MediaBox raster. Redo and
+    supplementary runs disable orientation correction and deskew, so only
+    scaling and the y-axis flip remain. The scale comes from the raster size:
+    the raster ignores /UserUnit, but the DPI that OCRmyPDF records on it can
+    include /UserUnit.
     """
     try:
         x_min, y_min, x_max, y_max = (float(value) for value in page.pageinfo.mediabox)
@@ -2182,12 +2534,105 @@ def _mask_existing_text(page: PageContext, image: Image.Image) -> None:
         page_width, page_height = page_height, page_width
     if not all(math.isfinite(size) and size > 0 for size in (page_width, page_height)):
         raise OCRError("OCR page has an invalid MediaBox for text masking")
-    scale_x = image.width / page_width
-    scale_y = image.height / page_height
+    return (
+        image.width / page_width,
+        image.height / page_height,
+        page_width,
+        page_height,
+    )
 
+
+def _ocrmypdf_mask_is_misplaced(
+    image: Image.Image,
+    scale: tuple[float, float, float, float],
+) -> bool:
+    """Return whether OCRmyPDF's DPI-based blanks missed the real text position.
+
+    OCRmyPDF scales text areas by the DPI recorded on the raster. That DPI
+    includes /UserUnit when the page DPI exceeds the rendering DPI, so its
+    blanks can land on scanned content instead of on the existing text.
+    """
+    scale_x, scale_y, page_width, page_height = scale
+    try:
+        dpi_x, dpi_y = (float(value) for value in image.info["dpi"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise OCRError("OCR image has no usable DPI for text masking") from exc
+    return (
+        abs(dpi_x / 72.0 - scale_x) * page_width > _TEXT_MASK_TOLERANCE_PIXELS
+        or abs(dpi_y / 72.0 - scale_y) * page_height > _TEXT_MASK_TOLERANCE_PIXELS
+    )
+
+
+def _blank_like_ocrmypdf(
+    image: Image.Image,
+    areas: list[_TextArea],
+    dpi: tuple[float, float],
+) -> None:
+    """Replay the text blanking of ``create_ocr_image`` in OCRmyPDF 17.8.1."""
+    draw = ImageDraw.ImageDraw(image)
+    xyscale = tuple(float(coord) / 72.0 for coord in dpi)
+    for bbox in areas:
+        draw.rectangle(
+            (
+                bbox[0] * xyscale[0],
+                image.height - bbox[3] * xyscale[1],
+                bbox[2] * xyscale[0],
+                image.height - bbox[1] * xyscale[1],
+            ),
+            fill="white",
+        )
+
+
+def _same_pixels(first: Image.Image, second: Image.Image) -> bool:
+    if first.size != second.size or first.mode != second.mode:
+        return False
+    for top in range(0, first.height, _PIXEL_COMPARISON_ROWS):
+        box = (0, top, first.width, min(first.height, top + _PIXEL_COMPARISON_ROWS))
+        if first.crop(box).tobytes() != second.crop(box).tobytes():
+            return False
+    return True
+
+
+def _restore_unmasked_raster(
+    page: PageContext,
+    image: Image.Image,
+    masked_areas: list[_TextArea],
+) -> None:
+    """Undo OCRmyPDF's text blanks by copying back the unmasked page raster.
+
+    OCRmyPDF opens the OCR image from this raster and blanks text areas in
+    memory; redo runs use no preprocessing that would change it otherwise.
+    The raster is used only if replaying OCRmyPDF's blanks on it reproduces
+    the OCR image exactly, so an unexpected pipeline fails instead of
+    recognizing a page with blanked scan content.
+    """
+    raster_path = page.get_path(_OCRMYPDF_PAGE_RASTER)
+    try:
+        with Image.open(raster_path) as raster:
+            raster.load()
+            unmasked = raster.copy()
+    except OSError as exc:
+        raise OCRError(
+            f"Could not read the OCR page raster for text masking: {exc}"
+        ) from exc
+    replay = unmasked.copy()
+    _blank_like_ocrmypdf(replay, masked_areas, image.info["dpi"])
+    if not _same_pixels(replay, image):
+        raise OCRError(
+            "Cannot correct OCR text masking: the OCR image does not match its "
+            "page raster"
+        )
+    image.paste(unmasked)
+
+
+def _blank_text_areas(
+    image: Image.Image,
+    areas: list[_TextArea],
+    scale: tuple[float, float, float, float],
+) -> None:
+    scale_x, scale_y, _page_width, _page_height = scale
     draw = ImageDraw.Draw(image)
-    for textarea in page.pageinfo.get_textareas(visible=None, corrupt=None) or ():
-        x0, y0, x1, y1 = (float(value) for value in textarea)
+    for x0, y0, x1, y1 in areas:
         draw.rectangle(
             (
                 x0 * scale_x,
@@ -2199,12 +2644,48 @@ def _mask_existing_text(page: PageContext, image: Image.Image) -> None:
         )
 
 
+def _mask_existing_text(
+    page: PageContext,
+    image: Image.Image,
+    *,
+    include_invisible: bool,
+) -> None:
+    """Blank existing text areas in the OCR image, in place.
+
+    Redo runs must not recognize text that the page already contains, but
+    OCRmyPDF's own blanking misses two cases. Its pdfminer patch removes the
+    widths of standard fonts without /Encoding, so their text is not blanked
+    at all, and its DPI-based scale misplaces the blanks on some /UserUnit
+    pages. This function undoes misplaced OCRmyPDF blanks and then blanks the
+    visible text areas, plus the glyphs of the affected standard fonts, at
+    their real raster position. Supplementary runs also blank invisible text
+    so that existing text layers are not recognized twice.
+    """
+    scale = _page_raster_scale(page, image)
+    masked_areas = _ocrmypdf_masked_areas(page)
+    areas = _text_areas(
+        page.pageinfo.get_textareas(
+            visible=None if include_invisible else True,
+            corrupt=None,
+        )
+    )
+    areas.extend(
+        box
+        for box, visible in _repaired_font_glyphs(page)
+        if visible or include_invisible
+    )
+    if masked_areas and _ocrmypdf_mask_is_misplaced(image, scale):
+        _restore_unmasked_raster(page, image, masked_areas)
+    _blank_text_areas(image, areas, scale)
+
+
 @ocrmypdf.hookimpl
 def filter_ocr_image(page: PageContext, image: Image.Image) -> None:
-    """Record OCRmyPDF's coordinate DPI and apply supplementary text masking."""
+    """Record OCRmyPDF's coordinate DPI and complete existing-text masking."""
     paddle_options = getattr(getattr(page, "options", None), "paddle", None)
-    if bool(getattr(paddle_options, "mask_all_text", False)):
-        _mask_existing_text(page, image)
+    mask_all_text = bool(getattr(paddle_options, "mask_all_text", False))
+    if mask_all_text or _ocrmypdf_mode(page) == "redo":
+        _mask_existing_text(page, image, include_invisible=mask_all_text)
 
     coordinate_dpi = float(page.pageinfo.dpi.to_scalar())
     if not math.isfinite(coordinate_dpi) or coordinate_dpi <= 0:

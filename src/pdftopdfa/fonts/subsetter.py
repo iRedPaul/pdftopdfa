@@ -39,6 +39,7 @@ from .glyph_mapping import (
 )
 from .glyph_usage import CharacterCode, collect_font_usage
 from .tounicode import (
+    cff_encoding_glyph_names,
     generate_tounicode_for_macroman,
     generate_tounicode_for_winansi,
     map_type0_character_codes_to_cids,
@@ -414,6 +415,7 @@ class FontSubsetter:
 
             is_symbolic = is_symbolic_font(font_obj)
             program_glyph_names = False
+            builtin_glyph_names = False
             if get_font_type(font_obj) == "TrueType":
                 encoding_map, program_glyph_names = (
                     _resolve_truetype_font_encoding_with_source(
@@ -430,6 +432,16 @@ class FontSubsetter:
             else:
                 # Resolve the PDF encoding for precise glyph selection.
                 encoding_map = _resolve_simple_font_encoding(font_obj)
+                if encoding_map is None and font_obj.get("/Encoding") is None:
+                    # Without /Encoding the program's built-in encoding selects
+                    # the glyphs, so the codes are not Unicode values.
+                    encoding_map = _builtin_cff_encoding(original_data)
+                    if not encoding_map:
+                        result.fonts_skipped.append(
+                            f"{font_name} (built-in encoding not subsettable)"
+                        )
+                        return
+                    builtin_glyph_names = True
 
             # Check fsType embedding restrictions
             if not _check_subsetting_allowed(original_data, font_name, result):
@@ -440,7 +452,7 @@ class FontSubsetter:
                 used_codes,
                 is_cid=False,
                 code_to_glyphname=encoding_map,
-                glyph_names_are_program=program_glyph_names,
+                glyph_names_are_program=program_glyph_names or builtin_glyph_names,
             )
 
             # For symbolic TrueType fonts, the cmap subtable gets
@@ -495,6 +507,34 @@ class FontSubsetter:
             warning = f"Error subsetting font '{font_name}': {e}"
             result.warnings.append(warning)
             logger.debug(warning)
+
+
+def _builtin_cff_encoding(font_data: bytes) -> dict[int, str] | None:
+    """Return the built-in encoding of a name-keyed CFF OpenType program.
+
+    fontTools resets a CFF Encoding to StandardEncoding when it subsets, so
+    only programs that already use StandardEncoding keep their glyph selection.
+
+    Args:
+        font_data: OpenType font bytes.
+
+    Returns:
+        Mapping from character codes to the program's glyph names, or None
+        when the program has no name-keyed CFF table or another Encoding.
+    """
+    from fontTools.ttLib import TTFont
+
+    try:
+        with TTFont(BytesIO(font_data)) as tt_font:
+            if "CFF " not in tt_font:
+                return None
+            top_dict = tt_font["CFF "].cff.topDictIndex[0]
+            if hasattr(top_dict, "ROS") or top_dict.Encoding != "StandardEncoding":
+                return None
+            return cff_encoding_glyph_names(top_dict)
+    except Exception:
+        logger.debug("Could not read the built-in CFF encoding", exc_info=True)
+        return None
 
 
 def _check_subsetting_allowed(

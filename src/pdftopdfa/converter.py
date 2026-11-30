@@ -923,7 +923,6 @@ _SANITIZE_WARNINGS: list[tuple[str, str]] = [
         "tt_symbolic_cmap_added",
         "symbolic TrueType font program(s) had (3,0) cmap added",
     ),
-    ("type1_encoding_added", "Type1 font(s) had /WinAnsiEncoding added"),
     ("boxes_normalized", "page box(es) normalized"),
     ("boxes_clipped", "page box(es) clipped to MediaBox"),
     ("malformed_boxes_removed", "malformed page box(es) removed"),

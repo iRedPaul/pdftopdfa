@@ -2013,10 +2013,27 @@ def test_filter_ocr_image_supplies_dpi_for_vector_only_force_page(
     assert ocr_paddle._coordinate_dpi_by_image == {page_image.resolve(): 600.0}
 
 
-@pytest.mark.parametrize("mask_all_text", [False, True])
-def test_filter_ocr_image_masks_existing_text_for_supplementary_ocr(
+def _blank_pdf(path: Path) -> Path:
+    with Pdf.new() as pdf:
+        pdf.add_blank_page(page_size=(100, 100))
+        pdf.save(path)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("mode", "mask_all_text", "requests"),
+    [
+        ("", False, []),
+        ("", True, [(None, None), (None, None)]),
+        ("redo", False, [(True, None), (True, None)]),
+        ("redo", True, [(True, None), (None, None)]),
+    ],
+)
+def test_filter_ocr_image_masks_existing_text_for_redo_and_supplementary_ocr(
     tmp_path: Path,
+    mode: str,
     mask_all_text: bool,
+    requests: list[tuple[object, object]],
 ) -> None:
     page_image = tmp_path / "supplementary.png"
     Image.new("RGB", (200, 200), "black").save(page_image, dpi=(144, 144))
@@ -2026,6 +2043,7 @@ def test_filter_ocr_image_masks_existing_text_for_supplementary_ocr(
         dpi = Resolution(144.0, 144.0)
         mediabox = (0.0, 0.0, 100.0, 100.0)
         rotation = 0
+        pageno = 0
 
         def get_textareas(
             self,
@@ -2036,8 +2054,12 @@ def test_filter_ocr_image_masks_existing_text_for_supplementary_ocr(
             return iter([(10.0, 20.0, 30.0, 40.0)])
 
     page_context = SimpleNamespace(
+        origin=_blank_pdf(tmp_path / "blank.pdf"),
         pageinfo=TextPageInfo(),
-        options=SimpleNamespace(paddle=SimpleNamespace(mask_all_text=mask_all_text)),
+        options=SimpleNamespace(
+            mode=mode,
+            paddle=SimpleNamespace(mask_all_text=mask_all_text),
+        ),
         get_path=lambda _name: page_image,
     )
     image = Image.new("RGB", (200, 200), "black")
@@ -2046,59 +2068,30 @@ def test_filter_ocr_image_masks_existing_text_for_supplementary_ocr(
     ocr_paddle.filter_ocr_image(page_context, image)
 
     # The PDF box spans x 20-60 px and y 120-160 px in the top-left raster.
-    assert image.getpixel((40, 140)) == (
-        (255, 255, 255) if mask_all_text else (0, 0, 0)
-    )
+    assert image.getpixel((40, 140)) == ((255, 255, 255) if requests else (0, 0, 0))
     assert image.getpixel((40, 100)) == (0, 0, 0)
     assert image.getpixel((100, 140)) == (0, 0, 0)
-    assert requested == ([(None, None)] if mask_all_text else [])
+    assert requested == requests
 
 
-@pytest.mark.parametrize(
-    ("origin", "rotate", "user_unit"),
-    [
-        ((0, 0), 0, 1.0),
-        ((200, 300), 0, 1.0),
-        ((-306, -396), 0, 1.0),
-        ((0, 0), 90, 1.0),
-        ((0, 0), 180, 1.0),
-        ((200, 300), 270, 1.0),
-        ((0, 0), 0, 2.0),
-        ((200, 300), 90, 0.5),
-    ],
-)
-def test_existing_text_mask_covers_rendered_text(
+def _redo_ocr_image(
     tmp_path: Path,
-    origin: tuple[int, int],
-    rotate: int,
-    user_unit: float,
-) -> None:
-    """Text areas share the raster's frame on shifted, rotated, scaled pages."""
-    input_path = tmp_path / "text.pdf"
-    raster_path = tmp_path / "text.png"
-    x0, y0 = origin
-    with Pdf.new() as pdf:
-        page = pdf.add_blank_page(page_size=(612, 792))
-        page.obj[Name.MediaBox] = Array([x0, y0, x0 + 612, y0 + 792])
-        if rotate:
-            page.obj[Name.Rotate] = rotate
-        if user_unit != 1.0:
-            page.obj[Name.UserUnit] = user_unit
-        font = Dictionary(
-            Type=Name.Font,
-            Subtype=Name.Type1,
-            BaseFont=Name.Helvetica,
-            Encoding=Name.WinAnsiEncoding,
-        )
-        page.obj[Name.Resources] = Dictionary(Font=Dictionary(F1=font))
-        page.obj[Name.Contents] = pdf.make_stream(
-            f"BT /F1 36 Tf {x0 + 60} {y0 + 672} Td (Native text) Tj ET".encode()
-        )
-        pdf.save(input_path)
+    input_path: Path,
+    *,
+    page_dpi: float,
+    mask_all_text: bool = False,
+) -> tuple[Image.Image, Image.Image]:
+    """Return the raster and OCR image of OCRmyPDF's real redo-mode masking.
 
-    # OCRmyPDF renders at the canvas DPI but records the page DPI, which
-    # includes /UserUnit, on the raster.
-    page_dpi = 100.0 * user_unit
+    OCRmyPDF renders at the canvas DPI but can record a page DPI that includes
+    /UserUnit on the raster; ``page_dpi`` sets that recorded DPI.
+    """
+    from ocrmypdf._options import ProcessingMode
+    from ocrmypdf._pipeline import create_ocr_image
+
+    work_folder = tmp_path / "work"
+    work_folder.mkdir()
+    raster_path = work_folder / "000001_rasterize.png"
     ocr_paddle.pypdfium_rasterizer.rasterize_pdf_page(
         input_file=input_path,
         output_file=raster_path,
@@ -2112,17 +2105,457 @@ def test_existing_text_mask_covers_rendered_text(
         options=None,
         use_cropbox=False,
     )
-    with Image.open(raster_path) as raster:
-        image = raster.convert("L")
-    image.info["dpi"] = (page_dpi, page_dpi)
     page_context = SimpleNamespace(
-        pageinfo=PdfInfo(input_path, detailed_analysis=True)[0]
+        origin=input_path,
+        pageno=0,
+        pageinfo=PdfInfo(input_path, detailed_analysis=True)[0],
+        options=SimpleNamespace(
+            mode=ProcessingMode.redo,
+            deskew=False,
+            paddle=SimpleNamespace(mask_all_text=mask_all_text),
+        ),
+        get_path=lambda name: work_folder / f"000001_{name}",
+        plugin_manager=SimpleNamespace(filter_ocr_image=ocr_paddle.filter_ocr_image),
     )
-    assert image.getextrema()[0] < 128
+    ocr_path = create_ocr_image(raster_path, page_context)
+    with Image.open(raster_path) as raster, Image.open(ocr_path) as ocr_image:
+        return raster.convert("L"), ocr_image.convert("L")
 
-    ocr_paddle._mask_existing_text(page_context, image)
 
+def _helvetica(*, encoded: bool) -> Dictionary:
+    font = Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica)
+    if encoded:
+        font[Name.Encoding] = Name.WinAnsiEncoding
+    return font
+
+
+@pytest.mark.parametrize("encoded", [True, False], ids=["winansi", "unencoded"])
+@pytest.mark.parametrize(
+    ("origin", "rotate", "user_unit"),
+    [
+        ((0, 0), 0, 1.0),
+        ((200, 300), 0, 1.0),
+        ((-306, -396), 0, 1.0),
+        ((0, 0), 90, 1.0),
+        ((0, 0), 180, 1.0),
+        ((200, 300), 270, 1.0),
+        ((0, 0), 0, 2.0),
+        ((200, 300), 90, 0.5),
+    ],
+)
+def test_redo_text_mask_covers_rendered_text(
+    tmp_path: Path,
+    origin: tuple[int, int],
+    rotate: int,
+    user_unit: float,
+    encoded: bool,
+) -> None:
+    """Text is blanked in the raster's frame on shifted, rotated, scaled pages.
+
+    OCRmyPDF finds no text area for Helvetica without /Encoding, and its own
+    blanks miss the text when the recorded DPI includes /UserUnit.
+    """
+    input_path = tmp_path / "text.pdf"
+    x0, y0 = origin
+    with Pdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(612, 792))
+        page.obj[Name.MediaBox] = Array([x0, y0, x0 + 612, y0 + 792])
+        if rotate:
+            page.obj[Name.Rotate] = rotate
+        if user_unit != 1.0:
+            page.obj[Name.UserUnit] = user_unit
+        page.obj[Name.Resources] = Dictionary(
+            Font=Dictionary(F1=_helvetica(encoded=encoded))
+        )
+        page.obj[Name.Contents] = pdf.make_stream(
+            f"BT /F1 36 Tf {x0 + 60} {y0 + 672} Td (Native text) Tj ET".encode()
+        )
+        pdf.save(input_path)
+
+    raster, image = _redo_ocr_image(
+        tmp_path,
+        input_path,
+        page_dpi=100.0 * user_unit,
+    )
+
+    assert raster.getextrema()[0] < 128
     assert image.getextrema() == (255, 255)
+
+
+@pytest.mark.parametrize("encoded", [True, False], ids=["winansi", "unencoded"])
+def test_redo_text_mask_restores_scan_under_misplaced_ocrmypdf_blank(
+    tmp_path: Path,
+    encoded: bool,
+) -> None:
+    """Content where OCRmyPDF's /UserUnit-scaled blank lands stays visible."""
+    input_path = tmp_path / "user-unit.pdf"
+    with Pdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(300, 400))
+        page.obj[Name.UserUnit] = 2
+        page.obj[Name.Resources] = Dictionary(
+            Font=Dictionary(F1=_helvetica(encoded=encoded))
+        )
+        # A recorded DPI twice the rendering DPI moves the text's blank from
+        # about x 20-105, y 56-77 to x 40-210, y 112-154: onto the dark box.
+        page.obj[Name.Contents] = pdf.make_stream(
+            b"0 g 60 120 140 20 re f\nBT /F1 18 Tf 20 60 Td (Native text) Tj ET"
+        )
+        pdf.save(input_path)
+
+    raster, image = _redo_ocr_image(tmp_path, input_path, page_dpi=200.0)
+
+    scale = 100.0 / 72.0
+    box_center = (round(130 * scale), round(image.height - 130 * scale))
+    text_region = (
+        round(20 * scale),
+        round(image.height - 75 * scale),
+        round(140 * scale),
+        round(image.height - 55 * scale),
+    )
+    assert raster.getpixel(box_center) == 0
+    assert raster.crop(text_region).getextrema()[0] < 128
+    assert image.getpixel(box_center) == 0
+    assert image.crop(text_region).getextrema() == (255, 255)
+
+
+@pytest.mark.parametrize("mask_all_text", [False, True])
+def test_supplementary_text_mask_covers_invisible_unencoded_text(
+    tmp_path: Path,
+    mask_all_text: bool,
+) -> None:
+    """Only supplementary runs blank invisible text, also in standard fonts."""
+    input_path = tmp_path / "invisible.pdf"
+    with Pdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(300, 200))
+        page.obj[Name.Resources] = Dictionary(
+            Font=Dictionary(F1=_helvetica(encoded=False))
+        )
+        # An old invisible text layer over dark scan content.
+        page.obj[Name.Contents] = pdf.make_stream(
+            b"0 g 10 40 280 60 re f\nBT 3 Tr /F1 24 Tf 20 60 Td (Old OCR) Tj ET"
+        )
+        pdf.save(input_path)
+
+    _raster, image = _redo_ocr_image(
+        tmp_path,
+        input_path,
+        page_dpi=100.0,
+        mask_all_text=mask_all_text,
+    )
+
+    scale = 100.0 / 72.0
+    text_center = (round(50 * scale), round(image.height - 66 * scale))
+    beside_text = (round(250 * scale), round(image.height - 66 * scale))
+    assert image.getpixel(text_center) == (255 if mask_all_text else 0)
+    assert image.getpixel(beside_text) == 0
+
+
+def test_redo_text_mask_rejects_raster_that_does_not_match_ocr_image(
+    tmp_path: Path,
+) -> None:
+    raster_path = tmp_path / "000001_rasterize.png"
+    raster = Image.new("L", (200, 200), 0)
+    raster.putpixel((150, 20), 128)
+    raster.save(raster_path, dpi=(288, 288))
+
+    class TextPageInfo:
+        mediabox = (0.0, 0.0, 100.0, 100.0)
+        rotation = 0
+        pageno = 0
+
+        def get_textareas(
+            self,
+            visible: bool | None = None,
+            corrupt: bool | None = None,
+        ) -> Iterator[tuple[float, float, float, float]]:
+            return iter([(10.0, 20.0, 30.0, 40.0)])
+
+    page_context = SimpleNamespace(
+        origin=_blank_pdf(tmp_path / "blank.pdf"),
+        pageinfo=TextPageInfo(),
+        options=SimpleNamespace(mode="redo"),
+        get_path=lambda name: tmp_path / f"000001_{name}",
+    )
+    # The OCR image records twice the raster's real DPI, like a /UserUnit 2
+    # page, but it is not the raster plus OCRmyPDF's blanks.
+    image = Image.new("L", (200, 200), 0)
+    image.info["dpi"] = (288.0, 288.0)
+
+    with pytest.raises(OCRError, match="does not match its page raster"):
+        ocr_paddle._mask_existing_text(page_context, image, include_invisible=False)
+
+
+@pytest.mark.parametrize(
+    ("font", "repaired"),
+    [
+        (
+            Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica),
+            True,
+        ),
+        (
+            Dictionary(
+                Type=Name.Font,
+                Subtype=Name.Type1,
+                BaseFont=Name("/Times-Roman"),
+                FirstChar=32,
+                LastChar=126,
+                Widths=Array([500] * 95),
+            ),
+            True,
+        ),
+        (
+            Dictionary(
+                Type=Name.Font,
+                Subtype=Name.TrueType,
+                BaseFont=Name.Arial,
+                FirstChar=32,
+                LastChar=126,
+                Widths=Array([500] * 95),
+            ),
+            True,
+        ),
+        (
+            Dictionary(
+                Type=Name.Font,
+                Subtype=Name.Type1,
+                BaseFont=Name.Helvetica,
+                Encoding=Name.WinAnsiEncoding,
+            ),
+            False,
+        ),
+        (
+            Dictionary(
+                Type=Name.Font,
+                Subtype=Name.TrueType,
+                BaseFont=Name.Verdana,
+                FirstChar=32,
+                LastChar=126,
+                Widths=Array([500] * 95),
+            ),
+            False,
+        ),
+    ],
+    ids=[
+        "helvetica",
+        "times-with-widths",
+        "arial-alias-with-widths",
+        "encoded-helvetica",
+        "verdana-with-widths",
+    ],
+)
+def test_text_mask_adds_exactly_the_text_areas_ocrmypdf_misses(
+    tmp_path: Path,
+    font: Dictionary,
+    repaired: bool,
+) -> None:
+    input_path = tmp_path / "font.pdf"
+    with Pdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(200, 100))
+        page.obj[Name.Resources] = Dictionary(Font=Dictionary(F1=font))
+        page.obj[Name.Contents] = pdf.make_stream(
+            b"BT /F1 12 Tf 20 50 Td (NATIVE HDR) Tj ET"
+        )
+        pdf.save(input_path)
+    pageinfo = PdfInfo(input_path, detailed_analysis=True)[0]
+
+    glyphs = ocr_paddle._repaired_font_glyphs(
+        SimpleNamespace(origin=input_path, pageinfo=pageinfo)
+    )
+
+    assert bool(list(pageinfo.get_textareas())) is not repaired
+    assert len(glyphs) == (10 if repaired else 0)
+    if repaired:
+        left = min(box[0] for box, _visible in glyphs)
+        right = max(box[2] for box, _visible in glyphs)
+        assert left == pytest.approx(20.0)
+        assert right > 80.0
+        assert all(box[2] > box[0] and visible for box, visible in glyphs)
+
+
+@pytest.mark.parametrize(
+    ("font", "text"),
+    [
+        (
+            Dictionary(
+                Type=Name.Font,
+                Subtype=Name.Type1,
+                BaseFont=Name("/Times-Roman"),
+                FirstChar=87,
+                LastChar=87,
+                Widths=Array([250]),
+            ),
+            b"WWWW",
+        ),
+        (
+            Dictionary(
+                Type=Name.Font,
+                Subtype=Name.Type1,
+                BaseFont=Name.Helvetica,
+                FirstChar=105,
+                LastChar=105,
+                Widths=Array([1000]),
+            ),
+            b"iiii",
+        ),
+        (Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Symbol), b"AAAA"),
+        (
+            Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.ZapfDingbats),
+            b"! !4",
+        ),
+        (
+            Dictionary(
+                Type=Name.Font,
+                Subtype=Name.TrueType,
+                BaseFont=Name.Arial,
+                FontDescriptor=Dictionary(
+                    Type=Name.FontDescriptor,
+                    FontName=Name.Arial,
+                    Flags=32,
+                    FontBBox=Array([-665, -325, 2000, 1040]),
+                    ItalicAngle=0,
+                    Ascent=905,
+                    Descent=-212,
+                    CapHeight=716,
+                    StemV=80,
+                ),
+            ),
+            # 0xD0 is emdash in StandardEncoding but Eth in WinAnsiEncoding.
+            b"A\xd0B",
+        ),
+        # StandardEncoding leaves 0xFC and 0xE4 undefined.
+        (_helvetica(encoded=False), b"G\xfc\xe4n"),
+    ],
+    ids=[
+        "narrow-widths",
+        "wide-widths",
+        "symbol",
+        "zapfdingbats",
+        "nonsymbolic-truetype",
+        "undefined-standard-codes",
+    ],
+)
+def test_repaired_glyph_boxes_match_pdfium_layout(
+    tmp_path: Path,
+    font: Dictionary,
+    text: bytes,
+) -> None:
+    """Each mask box starts where PDFium places the glyph and covers its ink.
+
+    PDFium advances by /Widths but draws each glyph at its built-in width. It
+    reads Symbol and ZapfDingbats through their own encodings, non-symbolic
+    fonts through StandardEncoding, and draws codes StandardEncoding leaves
+    undefined as Latin-1 glyphs advanced by the space width.
+    """
+    pdfium = pytest.importorskip("pypdfium2")
+    input_path = tmp_path / "font.pdf"
+    with Pdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(300, 100))
+        page.obj[Name.Resources] = Dictionary(Font=Dictionary(F1=font))
+        page.obj[Name.Contents] = pdf.make_stream(
+            b"BT /F1 18 Tf 20 50 Td (" + text + b") Tj ET"
+        )
+        pdf.save(input_path)
+
+    glyphs = ocr_paddle._repaired_font_glyphs(
+        SimpleNamespace(
+            origin=input_path,
+            pageinfo=PdfInfo(input_path, detailed_analysis=True)[0],
+        )
+    )
+    scale = 4
+    with pdfium.PdfDocument(input_path) as document:
+        text_page = document[0].get_textpage()
+        cells = [
+            text_page.get_charbox(index, loose=True)
+            for index in range(text_page.count_chars())
+        ]
+        raster = np.asarray(document[0].render(scale=scale).to_pil().convert("L"))
+
+    assert len(glyphs) == len(cells) == len(text)
+    for (box, _visible), cell in zip(glyphs, cells, strict=True):
+        # Each glyph starts where PDFium places it and spans its cell.
+        assert box[0] == pytest.approx(cell[0], abs=0.01)
+        assert box[2] >= cell[2] - 1.0
+    # PDFium's substitute fonts differ slightly from the AFM widths.
+    text_end = max(cell[2] for cell in cells)
+    assert max(box[2] for box, _visible in glyphs) <= text_end + 1.0
+    # Every inked column lies in a mask box, also where glyphs overlap.
+    inked_columns = (np.flatnonzero((raster < 128).any(axis=0)) + 0.5) / scale
+    assert inked_columns.size
+    for column in inked_columns:
+        assert any(box[0] - 0.5 <= column <= box[2] + 0.5 for box, _ in glyphs)
+
+
+def test_repaired_font_glyphs_read_page_without_walking_page_tree(
+    tmp_path: Path,
+) -> None:
+    """The page is found by object number and inherits its /Resources."""
+    # Written by hand: qpdf copies inherited attributes onto pages on save.
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3"
+        b" /MediaBox [0 0 200 100]"
+        b" /Resources << /Font << /F1 << /Type /Font /Subtype /Type1"
+        b" /BaseFont /Helvetica >> >> >> >>",
+    ]
+    contents = [b"BT /F1 12 Tf 20 50 Td (Page %d) Tj ET" % index for index in range(3)]
+    objects += [
+        b"<< /Type /Page /Parent 2 0 R /Contents %d 0 R >>" % (6 + index)
+        for index in range(3)
+    ]
+    objects += [
+        b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content)
+        for content in contents
+    ]
+    data = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(data))
+        data += b"%d 0 obj\n%s\nendobj\n" % (number, body)
+    xref = len(data)
+    data += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    data += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    data += b"trailer\n<< /Size %d /Root 1 0 R >>\n" % (len(objects) + 1)
+    data += b"startxref\n%d\n%%%%EOF\n" % xref
+    input_path = tmp_path / "inherited.pdf"
+    input_path.write_bytes(data)
+
+    with patch.object(
+        ocr_paddle.PDFPage,
+        "create_pages",
+        side_effect=AssertionError("page tree walked"),
+    ):
+        glyphs = ocr_paddle._repaired_font_glyphs(
+            SimpleNamespace(origin=input_path, pageinfo=SimpleNamespace(pageno=2))
+        )
+
+    assert len(glyphs) == len(b"Page 2")
+
+
+def test_repaired_font_glyphs_skip_pages_without_affected_fonts(
+    tmp_path: Path,
+) -> None:
+    input_path = tmp_path / "encoded.pdf"
+    with Pdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(200, 100))
+        page.obj[Name.Resources] = Dictionary(
+            Font=Dictionary(F1=_helvetica(encoded=True))
+        )
+        page.obj[Name.Contents] = pdf.make_stream(
+            b"BT /F1 12 Tf 20 50 Td (Encoded) Tj ET"
+        )
+        pdf.save(input_path)
+
+    with patch.object(
+        ocr_paddle,
+        "PDFPageInterpreter",
+        side_effect=AssertionError("page interpreted"),
+    ):
+        glyphs = ocr_paddle._repaired_font_glyphs(
+            SimpleNamespace(origin=input_path, pageinfo=SimpleNamespace(pageno=0))
+        )
+
+    assert glyphs == []
 
 
 def test_high_native_dpi_is_capped_before_real_rasterization(

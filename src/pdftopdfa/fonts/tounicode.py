@@ -8,6 +8,7 @@ import logging
 import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from typing import Any
 
 import pikepdf
 from fontTools import agl
@@ -295,6 +296,7 @@ def generate_tounicode_for_standard_encoding() -> dict[int, int]:
     """Generates code-to-Unicode mapping for StandardEncoding.
 
     Uses STANDARD_ENCODING glyph names resolved via Adobe Glyph List (AGL).
+    The ligatures fi and fl are only in the legacy AGL, not in AGLFN.
 
     Returns:
         Dictionary mapping character codes to Unicode codepoints.
@@ -303,6 +305,8 @@ def generate_tounicode_for_standard_encoding() -> dict[int, int]:
     for code, glyph_name in STANDARD_ENCODING.items():
         if glyph_name in agl.AGL2UV:
             code_to_unicode[code] = agl.AGL2UV[glyph_name]
+        elif len(legacy := agl.LEGACY_AGL2UV.get(glyph_name, ())) == 1:
+            code_to_unicode[code] = legacy[0]
     return code_to_unicode
 
 
@@ -484,7 +488,7 @@ def generate_tounicode_from_cff_program(
     """Build a Unicode mapping from a Type1C program's effective Encoding."""
     from io import BytesIO
 
-    from fontTools.cffLib import CFFFontSet, cffStandardStrings
+    from fontTools.cffLib import CFFFontSet
 
     try:
         font_set = CFFFontSet()
@@ -499,10 +503,33 @@ def generate_tounicode_from_cff_program(
             elif len(font_set.fontNames) > 1:
                 return {}
         top_dict = font_set[selected_name]
-        encoding = top_dict.Encoding
+        code_to_glyph = cff_encoding_glyph_names(top_dict)
     except Exception:
         return {}
+    if code_to_glyph is None:
+        return {}
 
+    result: dict[int, UnicodeValue] = {}
+    for code, glyph_name in code_to_glyph.items():
+        unicode_val = _glyph_name_unicode_value(glyph_name)
+        if unicode_val is not None:
+            result[code] = unicode_val
+    return result
+
+
+def cff_encoding_glyph_names(top_dict: Any) -> dict[int, str] | None:
+    """Map codes to glyphs through a name-keyed CFF font's built-in Encoding.
+
+    Args:
+        top_dict: fontTools CFF top dictionary of the font.
+
+    Returns:
+        Codes whose encoded glyph exists in the font's charset, or None when
+        the Encoding is not one of the forms CFF defines.
+    """
+    from fontTools.cffLib import cffStandardStrings
+
+    encoding = top_dict.Encoding
     if isinstance(encoding, list):
         code_to_glyph = enumerate(encoding)
     elif encoding == "StandardEncoding":
@@ -514,18 +541,14 @@ def generate_tounicode_from_cff_program(
             if sid
         )
     else:
-        return {}
+        return None
 
     charset = {str(glyph_name) for glyph_name in top_dict.charset}
-    result: dict[int, UnicodeValue] = {}
-    for code, glyph_name in code_to_glyph:
-        glyph_name = str(glyph_name)
-        if glyph_name == ".notdef" or glyph_name not in charset:
-            continue
-        unicode_val = _glyph_name_unicode_value(glyph_name)
-        if unicode_val is not None:
-            result[code] = unicode_val
-    return result
+    return {
+        code: str(glyph_name)
+        for code, glyph_name in code_to_glyph
+        if str(glyph_name) != ".notdef" and str(glyph_name) in charset
+    }
 
 
 def generate_tounicode_for_type3_font(

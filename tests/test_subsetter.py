@@ -1125,6 +1125,140 @@ class TestFontSubsetterFontFile3:
         assert fd.get("/FontFile2") is None
 
 
+def _make_standard_encoded_cff_otf_data(encoding: list[str] | None = None) -> bytes:
+    """Creates a CFF OpenType font whose built-in encoding is StandardEncoding.
+
+    Code 0xFB selects germandbls there, while U+00FB is ucircumflex. A given
+    ``encoding`` replaces StandardEncoding as the built-in encoding.
+    """
+    from fontTools.fontBuilder import FontBuilder
+    from fontTools.misc.psCharStrings import T2CharString
+
+    glyph_order = [".notdef", "space", "germandbls", "ucircumflex"]
+    fb = FontBuilder(1000, isTTF=False)
+    fb.setupGlyphOrder(glyph_order)
+    fb.setupCharacterMap({0x20: "space", 0xDF: "germandbls", 0xFB: "ucircumflex"})
+    fb.setupHorizontalMetrics({name: (500, 0) for name in glyph_order})
+    fb.setupHorizontalHeader(ascent=800, descent=-200)
+    fb.setupNameTable({"familyName": "StandardCFF", "styleName": "Regular"})
+    fb.setupOS2()
+    fb.setupPost()
+    charstrings = {}
+    for name in glyph_order:
+        charstring = T2CharString()
+        charstring.program = [100, 0, "rmoveto", 300, 0, 0, 500, -300, 0, "rlineto"]
+        charstring.program.append("endchar")
+        charstrings[name] = charstring
+    fb.setupCFF("StandardCFF", {}, charstrings, {})
+    if encoding is not None:
+        fb.font["CFF "].cff.topDictIndex[0].Encoding = encoding
+    buffer = BytesIO()
+    fb.font.save(buffer)
+    return buffer.getvalue()
+
+
+def _subset_encoding_less_type1(font_data: bytes, content: bytes):
+    """Subsets an embedded OpenType Type1 font that has no /Encoding."""
+    pdf = new_pdf()
+    font_stream = Stream(pdf, font_data)
+    font_stream[Name.Subtype] = Name.OpenType
+    font_obj = pdf.make_indirect(
+        Dictionary(
+            Type=Name.Font,
+            Subtype=Name.Type1,
+            BaseFont=Name("/StandardCFF"),
+            FirstChar=32,
+            LastChar=251,
+            Widths=Array([500] * 220),
+            FontDescriptor=pdf.make_indirect(
+                Dictionary(
+                    Type=Name.FontDescriptor,
+                    FontName=Name("/StandardCFF"),
+                    Flags=32,
+                    FontBBox=Array([0, 0, 500, 700]),
+                    ItalicAngle=0,
+                    Ascent=800,
+                    Descent=-200,
+                    CapHeight=700,
+                    StemV=80,
+                    FontFile3=pdf.make_indirect(font_stream),
+                )
+            ),
+        )
+    )
+    pdf.pages.append(
+        pikepdf.Page(
+            Dictionary(
+                Type=Name.Page,
+                MediaBox=Array([0, 0, 612, 792]),
+                Resources=Dictionary(Font=Dictionary(F1=font_obj)),
+                Contents=pdf.make_stream(content),
+            )
+        )
+    )
+    result = FontSubsetter(pdf).subset_all_fonts()
+    return result, font_obj
+
+
+class TestEncodingLessType1Subsetting:
+    """Type1 fonts without /Encoding select glyphs by built-in encoding."""
+
+    def test_keeps_glyph_of_builtin_encoding(self):
+        from fontTools.pens.boundsPen import BoundsPen
+        from fontTools.ttLib import TTFont
+
+        result, font_obj = _subset_encoding_less_type1(
+            _make_standard_encoded_cff_otf_data(),
+            b"BT /F1 12 Tf <FB> Tj ET",
+        )
+
+        assert len(result.fonts_subsetted) == 1
+        font_file = font_obj.FontDescriptor.FontFile3
+        with TTFont(BytesIO(font_file.read_bytes())) as subset:
+            glyph_set = subset.getGlyphSet()
+
+            def bounds(name):
+                pen = BoundsPen(glyph_set)
+                glyph_set[name].draw(pen)
+                return pen.bounds
+
+            drawn = {name for name in subset.getGlyphOrder() if bounds(name)}
+
+        assert "germandbls" in drawn
+        assert "ucircumflex" not in drawn
+
+    def test_skips_program_without_builtin_cff_encoding(self):
+        result, font_obj = _subset_encoding_less_type1(
+            _load_liberation_sans(),
+            b"BT /F1 12 Tf (A) Tj ET",
+        )
+
+        assert result.fonts_subsetted == []
+        assert any(
+            "built-in encoding not subsettable" in skipped
+            for skipped in result.fonts_skipped
+        )
+        assert "+" not in str(font_obj.BaseFont)
+
+    def test_skips_program_with_custom_builtin_encoding(self):
+        """fontTools would reset the custom Encoding to StandardEncoding."""
+        encoding = [".notdef"] * 256
+        encoding[0x41] = "germandbls"
+        font_data = _make_standard_encoded_cff_otf_data(encoding)
+
+        result, font_obj = _subset_encoding_less_type1(
+            font_data,
+            b"BT /F1 12 Tf <41> Tj ET",
+        )
+
+        assert result.fonts_subsetted == []
+        assert any(
+            "built-in encoding not subsettable" in skipped
+            for skipped in result.fonts_skipped
+        )
+        assert font_obj.FontDescriptor.FontFile3.read_bytes() == font_data
+
+
 class TestFindFontFile:
     """Tests for _find_font_file helper."""
 

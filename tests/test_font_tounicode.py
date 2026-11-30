@@ -6,6 +6,7 @@
 
 import copy
 import logging
+from io import BytesIO
 from unittest.mock import MagicMock, patch
 
 import pikepdf
@@ -1603,6 +1604,41 @@ class TestNoEncodingPUAGapFilling:
             Subtype=Name.Type1,
             BaseFont=Name("/TestType1C"),
             FontDescriptor=descriptor,
+            FirstChar=0xA0,
+            LastChar=0xA0,
+        )
+
+        assert FontEmbedder(pdf)._add_tounicode_to_simple_font(font_dict, "TestType1C")
+        to_unicode = _resolve_indirect(font_dict.ToUnicode)
+        mapping = parse_tounicode_cmap(bytes(to_unicode.read_bytes()))
+        assert mapping == {0xA0: 0x2220, 0xCD: 0x20}
+
+    def test_opentype_cff_uses_embedded_program_encoding(self) -> None:
+        """Encoding-less Type1 fonts read the CFF table of an OpenType program."""
+        glyph_names = [".notdef", "angle", "space"]
+        encoding = [".notdef"] * 256
+        encoding[0xA0] = "angle"
+        encoding[0xCD] = "space"
+        builder = _make_type1c_builder(glyph_names, encoding)
+        # A Unicode cmap that disagrees with the CFF Encoding.
+        builder.setupCharacterMap({0xA0: "space", 0xCD: "angle"})
+        program = BytesIO()
+        builder.font.save(program)
+
+        pdf = new_pdf()
+        font_file = pdf.make_stream(program.getvalue())
+        font_file[Name.Subtype] = Name.OpenType
+        font_dict = Dictionary(
+            Type=Name.Font,
+            Subtype=Name.Type1,
+            BaseFont=Name("/TestType1C"),
+            FontDescriptor=pdf.make_indirect(
+                Dictionary(
+                    Type=Name.FontDescriptor,
+                    FontName=Name("/TestType1C"),
+                    FontFile3=pdf.make_indirect(font_file),
+                )
+            ),
             FirstChar=0xA0,
             LastChar=0xA0,
         )

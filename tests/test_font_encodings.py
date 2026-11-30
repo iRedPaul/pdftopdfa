@@ -465,15 +465,21 @@ class TestEnsureEncoding:
 
         assert font_dict.get("/Encoding") == Name.WinAnsiEncoding
 
-    def test_type1_without_encoding_gets_winansi(self):
-        """Embedded non-symbolic Type1 font gets /WinAnsiEncoding."""
+    @pytest.mark.parametrize("subtype", ["/Type1", "/MMType1"])
+    def test_type1_without_encoding_keeps_builtin_encoding(self, subtype):
+        """Embedded non-symbolic Type1 fonts keep their program's encoding.
+
+        Adding /WinAnsiEncoding would change every code where the built-in
+        encoding differs, and PDF/A sets no encoding rule for Type1 fonts.
+        """
         pdf = new_pdf()
-        font_dict = self._make_embedded_font(pdf, subtype="/Type1", flags=32)
+        font_dict = self._make_embedded_font(pdf, subtype=subtype, flags=32)
         self._build_pdf_with_font(pdf, font_dict)
 
-        sanitize_truetype_encoding(pdf)
+        result = sanitize_truetype_encoding(pdf)
 
-        assert font_dict.get("/Encoding") == Name.WinAnsiEncoding
+        assert font_dict.get("/Encoding") is None
+        assert sum(result.values()) == 0
 
     def test_font_with_existing_encoding_not_modified(self):
         """Font with existing /Encoding is not overwritten."""

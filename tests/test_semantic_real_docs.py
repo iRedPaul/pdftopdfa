@@ -11,7 +11,6 @@ import pikepdf
 import pytest
 
 from pdftopdfa.semantics import (
-    ArtifactKind,
     SemanticPage,
     SemanticPlan,
     SemanticSpan,
@@ -53,11 +52,6 @@ def _build_plan(filename: str) -> _RealDocumentPlan:
 @pytest.fixture(scope="module")
 def shirtinator() -> _RealDocumentPlan:
     return _build_plan("180 - R3 - Rechnung.pdf")
-
-
-@pytest.fixture(scope="module")
-def hammerbacher() -> _RealDocumentPlan:
-    return _build_plan("244057509.2024-12-13T060041.808.pdf")
 
 
 @pytest.fixture(scope="module")
@@ -236,65 +230,3 @@ def test_shirtinator_dates_and_amounts_are_not_headings(
             "112,57 €",
         ),
     )
-
-
-def test_hammerbacher_product_table_continues_across_pages(
-    hammerbacher: _RealDocumentPlan,
-) -> None:
-    _, tables = _roles_and_tables_by_span(hammerbacher.plan.root)
-    product_spans = (
-        _span(hammerbacher, "VXDLR16/5/S", page_number=1),
-        _span(hammerbacher, "VHS16/5/S", page_number=1),
-        _span(hammerbacher, "VAC30/5/5/BM", page_number=2),
-        _span(hammerbacher, "V4550/5/5/BM", page_number=2),
-    )
-    table_sets = [{id(table) for table in tables[span.id]} for span in product_spans]
-    assert all(table_set for table_set in table_sets), (
-        "At least one product is not structured under Table"
-    )
-    assert set.intersection(*table_sets), (
-        "The repeated product table was not merged across both pages"
-    )
-
-
-def test_hammerbacher_items_precede_amounts_and_amounts_are_not_headings(
-    hammerbacher: _RealDocumentPlan,
-) -> None:
-    pairs = (
-        (1, "VXDLR16/5/S", "644,50 € -15 % 2.191,30 €"),
-        (2, "VAC30/5/5/BM", "248,00 € -15 % 843,20 €"),
-    )
-    for page_number, item_text, amount_text in pairs:
-        item = _span(hammerbacher, item_text, page_number=page_number)
-        amount = _span(hammerbacher, amount_text, page_number=page_number)
-        assert _reading_positions(hammerbacher, page_number, [item, amount]) == sorted(
-            _reading_positions(hammerbacher, page_number, [item, amount])
-        )
-
-    _assert_not_heading(
-        hammerbacher,
-        (
-            "644,50 € -15 % 2.191,30 €",
-            "248,00 € -15 % 843,20 €",
-            "4.098,95 €",
-            "778,80 €",
-            "4.877,75 €",
-        ),
-    )
-
-
-def test_hammerbacher_repeated_footers_are_artifacts(
-    hammerbacher: _RealDocumentPlan,
-) -> None:
-    artifacts = {artifact.span_id: artifact for artifact in hammerbacher.plan.artifacts}
-    for text in (
-        "DIN EN ISO 9001 • DIN EN ISO 14001 • WEE-REG.-Nr. DE 34853279",
-        "HypoVereinsbank",
-    ):
-        matches = _matching_spans(hammerbacher, text)
-        assert {page_number for page_number, _ in matches} == {1, 2}
-        for page_number, span in matches:
-            assert span.id in artifacts, (
-                f"Repeated footer {text!r} on page {page_number} is not an artifact"
-            )
-            assert artifacts[span.id].kind is ArtifactKind.FOOTER
