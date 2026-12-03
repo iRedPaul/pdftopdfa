@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.10.3] - 2026-12-03
+
+### Changes
+
+- Update PaddleOCR to 3.8.0 and PaddleX to 3.8.0, with unchanged OCR output and accepted language codes
+
 ## [0.10.2] - 2026-11-30
 
 ### Bug Fixes
