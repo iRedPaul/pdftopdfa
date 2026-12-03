@@ -130,7 +130,7 @@ Do not install both extras in the same Python installation: `onnxruntime` and
 DirectML on Windows 11 with a DirectX 12-capable integrated or dedicated Intel,
 AMD, or NVIDIA GPU and a current graphics driver.
 
-OCR uses PaddleOCR 3.7 with the selected ONNX Runtime provider. Installing the
+OCR uses PaddleOCR 3.8 with the selected ONNX Runtime provider. Installing the
 DirectML extra does not select it automatically; use
 `--ocr-execution-provider directml` or
 `ocr_execution_provider="directml"`. CPU remains the default. If DirectML is
@@ -188,7 +188,7 @@ are present.
 `--ocr-lang` defaults to `en`. Use `de` for German and `de+en` for mixed
 German/English recognition. Latin-script languages restrict decoding to Latin
 letters while retaining numbers, punctuation, and symbols, which prevents
-Chinese-character output on German scans. The accepted PaddleOCR 3.7 codes are:
+Chinese-character output on German scans. The accepted PaddleOCR 3.8 codes are:
 
 `af`, `az`, `bs`, `ca`, `ch`, `chinese_cht`, `cs`, `cy`, `da`, `de`, `en`,
 `es`, `et`, `eu`, `fi`, `fr`, `french`, `ga`, `german`, `gl`, `hr`, `hu`,

@@ -52,8 +52,8 @@ def test_cpu_and_directml_runtimes_are_separate_extras() -> None:
     assert not any(
         dependency.startswith("onnxruntime==") for dependency in directml_dependencies
     )
-    assert "paddlex[ocr]==3.7.2" in cpu_dependencies
-    assert "paddlex[ocr]==3.7.2" in directml_dependencies
+    assert "paddlex[ocr]==3.8.0" in cpu_dependencies
+    assert "paddlex[ocr]==3.8.0" in directml_dependencies
 
     forbidden_engines = ("paddlepaddle", "torch", "transformers")
     assert not any(

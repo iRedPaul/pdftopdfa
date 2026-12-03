@@ -7,7 +7,7 @@ PDFs. General CLI and API usage is documented in the
 ## Architecture
 
 Text detection, recognition, word positions, and deskew use PP-OCRv6 Medium
-from PaddleOCR 3.7 through ONNX Runtime. CPU inference is the default;
+from PaddleOCR 3.8 through ONNX Runtime. CPU inference is the default;
 DirectML inference is an explicit opt-in. OCRmyPDF is used for page
 rasterization, searchable text-layer generation, page merging, and PDF geometry.
 
@@ -281,7 +281,7 @@ rejects non-Latin letters. Accented Latin letters, numbers, punctuation, and
 symbols remain available. Selecting `ch`, `chinese_cht`, or `japan`, including
 in a mixed language list, keeps the full model character set available.
 
-Accepted PaddleOCR 3.7 codes:
+Accepted PaddleOCR 3.8 codes:
 
 `af`, `az`, `bs`, `ca`, `ch`, `chinese_cht`, `cs`, `cy`, `da`, `de`, `en`,
 `es`, `et`, `eu`, `fi`, `fr`, `french`, `ga`, `german`, `gl`, `hr`, `hu`,
