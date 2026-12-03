@@ -162,7 +162,7 @@ _NON_LATIN_OCR_LANGUAGES = frozenset({"ch", "chinese_cht", "japan"})
 
 
 def validate_ocr_languages(languages: list[str]) -> list[str]:
-    """Validate and return PaddleOCR 3.7 PP-OCRv6 language codes."""
+    """Validate and return PaddleOCR 3.8 PP-OCRv6 language codes."""
     if not languages or any(not language for language in languages):
         raise ValueError("At least one OCR language must be specified")
 
@@ -3133,7 +3133,7 @@ def apply_ocr(
     Args:
         input_path: Path to the input PDF.
         output_path: Path for the OCR-processed PDF.
-        languages: PaddleOCR 3.7 PP-OCRv6 language codes (default: ``["en"]``).
+        languages: PaddleOCR 3.8 PP-OCRv6 language codes (default: ``["en"]``).
             Latin-script languages restrict recognition to Latin letters.
             Example: ``["de", "en"]`` for German + English recognition.
         detection_model_dir: Compatible PP-OCRv6 Medium detection model directory.
